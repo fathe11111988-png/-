@@ -138,6 +138,9 @@ def make_trades(coin, bars, tf, period=10, multiplier=3.0):
     while i < len(bars)-2:
         if direction[i] == 1 and direction[i-1] == -1:
             entry_i = i + 1
+            if bars[entry_i][0] < START:
+                i += 1
+                continue
             entry = bars[entry_i][1]
             stop_line = upper[i]
             if stop_line is None or stop_line >= entry:
