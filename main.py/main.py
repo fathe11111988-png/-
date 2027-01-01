@@ -1,6 +1,5 @@
-"""Bitget Spot backtest: Trend Pullback strategy.
+"""Bitget Spot backtest: Pine v4 Supertrend, buy-only.
 No live orders, no leverage, no short selling, no API keys required.
-Tests 5m entries with a confirmed 15m trend, plus standalone 15m entries.
 """
 import json, math, os, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,10 +10,8 @@ COINS = ("BTC ETH SOL XRP ADA TIA WLD NEAR STX ENA ICP APT FET HYPE LINK AVAX "
 
 DAYS, WARMUP = 10, 2
 FEE, SLIP = 0.001, 0.0005             # each side: 0.10% fee + 0.05% slippage
-REWARD_RISKS = (1.0, 1.2, 1.5)
-MAX_HOLD, MAX_OPEN, RISK = 24, 3, 0.01
-PULLBACK_ATR, STOP_BUFFER_ATR = 0.15, 0.10
-MIN_RSI, RSI_RISING = 45.0, True
+MAX_OPEN, RISK = 3, 0.01
+SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER = 10, 3.0
 
 NOW = int(time.time() // 300 * 300)
 START = NOW - DAYS * 86400
