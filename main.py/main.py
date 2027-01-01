@@ -307,6 +307,11 @@ def report(label, trades):
 
 
 # ───────────── Scalp Pro: EMA/RSI/ATR pullback scalping ─────────────
+# Expert backtest settings: 100% Spot allocation, one position at a time.
+SCALP_EXPERT_CAPITAL = 10000.0
+SCALP_EXPERT_FEE = 0.0005       # 0.05% per side
+SCALP_EXPERT_SLIP = SLIP        # retain 0.05% slippage per side
+
 SCALP = {
     "fast": 9, "slow": 21, "trend": 50, "rsi": 7,
     "rsi_buy": 52.0, "rsi_sell": 48.0, "pull_bars": 6,
@@ -462,8 +467,8 @@ def make_scalp_trades(coin, bars, tf):
         if exit_i is None or exit_price is None or exit_price <= 0:
             i += 1
             continue
-        buy_at, sell_at = entry*(1+SLIP), exit_price*(1-SLIP)
-        net = sell_at/buy_at*(1-FEE)**2-1
+        buy_at, sell_at = entry*(1+SCALP_EXPERT_SLIP), exit_price*(1-SCALP_EXPERT_SLIP)
+        net = sell_at/buy_at*(1-SCALP_EXPERT_FEE)**2-1
         risk_pct = max((entry-sl)/entry, 0.003)
         trades.append({
             "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
@@ -475,8 +480,30 @@ def make_scalp_trades(coin, bars, tf):
     return trades
 
 
+def expert_spot_portfolio(candidates):
+    """One 100%-equity Spot position at a time; never opens shorts."""
+    selected = []
+    available_at = -1
+    for trade in sorted(candidates, key=lambda x: x["in"]):
+        if trade["in"] < available_at:
+            continue
+        trade["size"] = 1.0
+        selected.append(trade)
+        available_at = trade["out"]
+    return selected
+
+
+def report_expert(label, trades):
+    report(label, trades)
+    ending = SCALP_EXPERT_CAPITAL
+    for t in sorted(trades, key=lambda x: x["out"]):
+        ending *= 1.0 + t["net"]
+    print(f"{label} CAPITAL: initial=${SCALP_EXPERT_CAPITAL:,.2f} ending=${ending:,.2f} net=${ending-SCALP_EXPERT_CAPITAL:+,.2f}", flush=True)
+
+
 def run_scalp_pro(raw, tf):
-    print(f"\\n========== SCALP PRO: {tf}m ==========", flush=True)
+    print(f"\\n========== SCALP PRO EXPERT SPOT: {tf}m ==========", flush=True)
+    print(f"EXPERT SETTINGS: capital=${SCALP_EXPERT_CAPITAL:.2f}, position=100%, fee={SCALP_EXPERT_FEE*100:.2f}% per side, slippage={SCALP_EXPERT_SLIP*100:.2f}% per side, long-only, one position at a time; no live orders", flush=True)
     candidates = []
     for coin, pair in raw.items():
         bars = pair[0] if tf == 5 else pair[1]
@@ -484,19 +511,19 @@ def run_scalp_pro(raw, tf):
             continue
         trades = make_scalp_trades(coin, bars, tf)
         candidates.extend(trades)
-        print(f"{coin} {tf}m Scalp Pro: {len(trades)} closed trades", flush=True)
-    all_trades = portfolio([dict(t) for t in candidates])
+        print(f"{coin} {tf}m Scalp Pro Expert: {len(trades)} closed trades", flush=True)
+    all_trades = expert_spot_portfolio([dict(t) for t in candidates])
     train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
     test = [t for t in candidates if t["in"] >= SPLIT]
-    train_trades = portfolio([dict(t) for t in train])
-    test_trades = portfolio([dict(t) for t in test])
-    report(f"SCALP PRO ALL ({DAYS}d)", all_trades)
-    report(f"SCALP PRO TRAIN ({TRAIN_DAYS}d)", train_trades)
-    report(f"SCALP PRO TEST ({DAYS-TRAIN_DAYS}d)", test_trades)
+    train_trades = expert_spot_portfolio([dict(t) for t in train])
+    test_trades = expert_spot_portfolio([dict(t) for t in test])
+    report_expert(f"SCALP PRO EXPERT ALL ({DAYS}d)", all_trades)
+    report_expert(f"SCALP PRO EXPERT TRAIN ({TRAIN_DAYS}d)", train_trades)
+    report_expert(f"SCALP PRO EXPERT TEST ({DAYS-TRAIN_DAYS}d)", test_trades)
     counts = {}
     for t in test_trades:
         counts[t["reason"]] = counts.get(t["reason"], 0)+1
-    print("SCALP PRO TEST exits: " + (", ".join(f"{k}={v}" for k,v in sorted(counts.items())) if counts else "none"), flush=True)
+    print("SCALP PRO EXPERT TEST exits: " + (", ".join(f"{k}={v}" for k,v in sorted(counts.items())) if counts else "none"), flush=True)
 
 
 def run_backtest():
