@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 DB = os.environ.get("DB_PATH", "/data/paper_portfolio.db")
 if not os.path.isdir(os.path.dirname(DB) or "."):
@@ -14,9 +15,18 @@ S = {"tickers":{}, "market":None, "updated":0, "error":None, "confidence":0}
 LOCK = threading.RLock()
 
 def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
+@contextmanager
 def conn():
     c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA foreign_keys=ON"); return c
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 def init():
     os.makedirs(os.path.dirname(DB) or ".",exist_ok=True)
     with conn() as c:
