@@ -90,120 +90,82 @@ def resample(bars, minutes):
     return out
 
 
-def ema(values, period):
-    out, alpha, value = [None] * len(values), 2.0 / (period + 1), None
-    for i, x in enumerate(values):
-        value = x if value is None else value + alpha * (x - value)
-        out[i] = value
+def true_ranges(bars):
+    out = []
+    for i, b in enumerate(bars):
+        prev = bars[i-1][4] if i else b[4]
+        out.append(max(b[2]-b[3], abs(b[2]-prev), abs(b[3]-prev)))
     return out
 
 
-def indicators(bars):
+def supertrend(bars, period=10, multiplier=3.0, change_atr=True):
+    """Pine Script v4 Supertrend port; default ATR is Wilder's RMA."""
     n = len(bars)
-    closes = [b[4] for b in bars]
-    e20, e50 = ema(closes, 20), ema(closes, 50)
-    atr, rsi = [None] * n, [None] * n
-    gains, losses, tr_values = [], [], []
-    avg_gain = avg_loss = None
+    tr = true_ranges(bars)
+    atr = [None] * n
+    if change_atr:
+        if n >= period:
+            atr[period-1] = sum(tr[:period]) / period
+            for i in range(period, n):
+                atr[i] = (atr[i-1] * (period-1) + tr[i]) / period
+    else:
+        for i in range(period-1, n):
+            atr[i] = sum(tr[i-period+1:i+1]) / period
+    upper, lower, direction = [None]*n, [None]*n, [1]*n
     for i, b in enumerate(bars):
-        _, o, h, l, c, v = b
-        prev = bars[i-1][4] if i else c
-        tr_values.append(max(h-l, abs(h-prev), abs(l-prev)))
-        if i == 0:
-            atr[i] = tr_values[i]
-        elif i < 14:
-            atr[i] = sum(tr_values) / len(tr_values)
+        if atr[i] is None:
+            continue
+        src = (b[2] + b[3]) / 2.0
+        raw_up, raw_dn = src-multiplier*atr[i], src+multiplier*atr[i]
+        prev_up = upper[i-1] if i and upper[i-1] is not None else raw_up
+        prev_dn = lower[i-1] if i and lower[i-1] is not None else raw_dn
+        upper[i] = max(raw_up, prev_up) if i and bars[i-1][4] > prev_up else raw_up
+        lower[i] = min(raw_dn, prev_dn) if i and bars[i-1][4] < prev_dn else raw_dn
+        prev_dir = direction[i-1] if i else 1
+        if prev_dir == -1 and b[4] > prev_dn:
+            direction[i] = 1
+        elif prev_dir == 1 and b[4] < prev_up:
+            direction[i] = -1
         else:
-            atr[i] = (atr[i-1] * 13 + tr_values[i]) / 14
-        change = c - prev
-        gains.append(max(change, 0.0))
-        losses.append(max(-change, 0.0))
-        if i == 14:
-            avg_gain, avg_loss = sum(gains[1:15])/14, sum(losses[1:15])/14
-        elif i > 14:
-            avg_gain = (avg_gain * 13 + gains[i]) / 14
-            avg_loss = (avg_loss * 13 + losses[i]) / 14
-        if i >= 14:
-            rsi[i] = 100.0 if avg_loss == 0 else 100 - 100/(1 + avg_gain/avg_loss)
-    return {"ema20": e20, "ema50": e50, "atr": atr, "rsi": rsi}
+            direction[i] = prev_dir
+    return direction, upper, lower
 
 
-def trend_is_up(bars, ind, i):
-    return (i >= 50 and bars[i][4] > ind["ema50"][i]
-            and ind["ema20"][i] > ind["ema50"][i])
-
-
-def entry_signal(bars, ind, i, trend_ok):
-    """Signal is evaluated only after candle i has closed."""
-    if not trend_ok or i < 50:
-        return None
-    b = bars[i]
-    prev = bars[i-1]
-    atr = ind["atr"][i]
-    rsi, prev_rsi = ind["rsi"][i], ind["rsi"][i-1]
-    e20, prev_e20 = ind["ema20"][i], ind["ema20"][i-1]
-    if not atr or not rsi or prev_rsi is None:
-        return None
-    # Pullback near EMA20, then a bullish close back above it.
-    near_ema = b[3] <= e20 + PULLBACK_ATR * atr
-    reclaim = b[4] > e20 and b[4] > b[1]
-    recent_pullback = prev[4] <= prev_e20 + 0.35 * ind["atr"][i-1]
-    momentum = rsi > MIN_RSI and (not RSI_RISING or rsi > prev_rsi)
-    if not (near_ema and reclaim and recent_pullback and momentum):
-        return None
-    # Stop below the lowest low in the preceding six closed bars, including signal bar.
-    swing_low = min(x[3] for x in bars[i-5:i+1])
-    stop = swing_low - STOP_BUFFER_ATR * atr
-    entry = b[4]
-    if stop <= 0 or stop >= entry:
-        return None
-    return {"entry": entry, "stop": stop, "rsi": rsi, "atr": atr}
-
-
-def make_trades(coin, bars, tf, trend_bars, trend_ind, rr):
-    ind = indicators(bars)
+def make_trades(coin, bars, tf, period=10, multiplier=3.0):
+    direction, upper, lower = supertrend(bars, period, multiplier, True)
     trades = []
-    trend_index = {b[0]: i for i, b in enumerate(trend_bars)}
-    for i in range(51, len(bars)-1):
-        close_time = bars[i][0] + tf*60
-        if close_time < START:
-            continue
-        if tf == 5:
-            # Use only the latest 15m candle that had fully closed at signal time.
-            trend_start = ((close_time - 900) // 900) * 900
-            ti = trend_index.get(trend_start)
-            trend_ok = ti is not None and trend_is_up(trend_bars, trend_ind, ti)
+    i = max(period, 1)
+    while i < len(bars)-2:
+        if direction[i] == 1 and direction[i-1] == -1:
+            entry_i = i + 1
+            entry = bars[entry_i][1]
+            stop_line = upper[i]
+            if stop_line is None or stop_line >= entry:
+                i += 1
+                continue
+            exit_i = None
+            for j in range(entry_i, len(bars)-1):
+                if direction[j] == -1 and direction[j-1] == 1:
+                    exit_i = j + 1
+                    break
+            if exit_i is None:
+                i += 1
+                continue
+            exit_price = bars[exit_i][1]
+            if exit_price <= 0:
+                i += 1
+                continue
+            buy_at, sell_at = entry*(1+SLIP), exit_price*(1-SLIP)
+            net = sell_at/buy_at*(1-FEE)**2 - 1
+            trades.append({
+                "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+                "gross": exit_price/entry-1, "net": net,
+                "risk": (entry-stop_line)/entry + 2*(FEE+SLIP),
+                "rr": 0, "reason": "SUPERTREND_EXIT", "rsi": 0
+            })
+            i = exit_i
         else:
-            trend_ok = trend_is_up(bars, ind, i)
-        sig = entry_signal(bars, ind, i, trend_ok)
-        if not sig:
-            continue
-        entry, stop = sig["entry"], sig["stop"]
-        unit_risk = entry - stop
-        target = entry + unit_risk * rr
-        exit_price, exit_index, reason = None, None, None
-        last_j = min(i + MAX_HOLD, len(bars)-1)
-        for j in range(i+1, last_j+1):
-            # Conservative ordering: if stop and target touch in one candle, count stop.
-            if bars[j][3] <= stop:
-                exit_price, exit_index, reason = min(bars[j][1], stop), j, "STOP"
-                break
-            if bars[j][2] >= target:
-                exit_price, exit_index, reason = target, j, "TARGET"
-                break
-            if j == i + MAX_HOLD:
-                exit_price, exit_index, reason = bars[j][4], j, "TIME"
-                break
-        if exit_price is None:
-            continue
-        buy_at, sell_at = entry*(1+SLIP), exit_price*(1-SLIP)
-        net = sell_at/buy_at*(1-FEE)**2 - 1
-        trades.append({
-            "coin": coin, "in": close_time, "out": bars[exit_index][0]+tf*60,
-            "gross": exit_price/entry-1, "net": net,
-            "risk": unit_risk/entry + 2*(FEE+SLIP),
-            "rr": rr, "reason": reason, "rsi": sig["rsi"]
-        })
+            i += 1
     return trades
 
 
@@ -244,51 +206,42 @@ def report(label, trades):
 
 
 def run_backtest():
-    print(f"STRATEGY=Trend Pullback | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d")
-    print(f"SETTINGS: EMA20/EMA50 trend; pullback to EMA20 within {PULLBACK_ATR} ATR; "
-          f"RSI14>{MIN_RSI} rising; stop=6-bar low - {STOP_BUFFER_ATR} ATR; "
-          f"fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side")
+    print(f"STRATEGY=Supertrend Buy-Only | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
+    print(f"SETTINGS: Pine v4 ATR Period={SUPERTREND_PERIOD}, Multiplier={SUPERTREND_MULTIPLIER}, Change ATR=true (Wilder RMA); buy on confirmed flip up, exit on confirmed flip down; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
     print(f"Downloading Bitget Spot candles for {len(COINS)} coins...", flush=True)
     with ThreadPoolExecutor(6) as pool:
         raw = dict(pool.map(fetch, COINS))
     if not raw.get("BTC"):
         raise SystemExit("No BTC data downloaded.")
-    results = {}
-    for coin, five in raw.items():
-        if not five:
-            continue
-        fifteen = resample(five, 15)
-        raw[coin] = (five, fifteen)
+    for coin, five in list(raw.items()):
+        if five:
+            raw[coin] = (five, resample(five, 15))
     for tf in (5, 15):
-        print(f"\n========== TEST MODE: {tf}m ==========", flush=True)
-        for rr in REWARD_RISKS:
-            candidates = []
-            for coin, pair in raw.items():
-                five, fifteen = pair
-                bars = five if tf == 5 else fifteen
-                if len(bars) < 100:
-                    continue
-                trend_bars = fifteen
-                trend_ind = indicators(trend_bars)
-                candidates.extend(make_trades(coin, bars, tf, trend_bars, trend_ind, rr))
-            selected = portfolio(candidates)
-            results[(tf, rr)] = selected
-            print(f"\n--- {tf}m | target={rr:.1f}R ---", flush=True)
-            report(f"ALL ({DAYS}d)", selected)
-            report(f"TRAIN ({TRAIN_DAYS}d)", [t for t in selected if t["in"] < SPLIT])
-            report(f"TEST ({DAYS-TRAIN_DAYS}d)", [t for t in selected if t["in"] >= SPLIT])
-            by_coin = {}
-            for t in selected:
-                if t["in"] >= SPLIT:
-                    by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
-            if by_coin:
-                print("TEST by coin: " + " ".join(
-                    f"{c}={100*v:+.2f}%" for c, v in sorted(by_coin.items(), key=lambda x: -x[1])))
-    print("\n========== BACKTEST COMPLETE ==========", flush=True)
+        print(f"\\n========== TEST MODE: {tf}m ==========", flush=True)
+        candidates = []
+        for coin, pair in raw.items():
+            bars = pair[0] if tf == 5 else pair[1]
+            if len(bars) < SUPERTREND_PERIOD + 5:
+                continue
+            coin_trades = make_trades(coin, bars, tf, SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER)
+            candidates.extend(coin_trades)
+            print(f"{coin} {tf}m: {len(coin_trades)} completed buy/sell cycles", flush=True)
+        selected = portfolio(candidates)
+        report(f"ALL ({DAYS}d)", selected)
+        report(f"TRAIN ({TRAIN_DAYS}d)", [t for t in selected if t["in"] < SPLIT])
+        report(f"TEST ({DAYS-TRAIN_DAYS}d)", [t for t in selected if t["in"] >= SPLIT])
+        by_coin = {}
+        for t in selected:
+            if t["in"] >= SPLIT:
+                by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
+        if by_coin:
+            print("TEST by coin: " + " ".join(
+                f"{c}={100*v:+.2f}%" for c, v in sorted(by_coin.items(), key=lambda x: -x[1])), flush=True)
+    print("\\n========== BACKTEST COMPLETE ==========", flush=True)
     print("All results are simulated; no live orders were sent.", flush=True)
 
 
-_STATUS = {"state": "starting", "message": "Starting Trend Pullback backtest", "error": None}
+_STATUS = {"state": "starting", "message": "Starting Supertrend backtest", "error": None}
 _STATUS_LOCK = threading.Lock()
 
 
@@ -309,7 +262,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def _run_background():
     with _STATUS_LOCK:
-        _STATUS.update(state="running", message="Downloading data and running Trend Pullback tests", error=None)
+        _STATUS.update(state="running", message="Downloading data and running Supertrend tests", error=None)
     try:
         run_backtest()
         with _STATUS_LOCK:
