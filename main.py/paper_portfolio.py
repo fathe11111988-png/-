@@ -229,7 +229,7 @@ HTML=r'''<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta na
 <h2>نبض السوق <span class="pill" id="status">جارٍ الاتصال</span></h2><div class="grid"><div class="card metric"><small>مخاطر السوق</small><b id="risk">--</b><small id="label">--</small></div><div class="card metric"><small>ثقة البيانات</small><b id="confidence">--</b><small>المصادر الأساسية</small></div><div class="card metric"><small>BTC 24 ساعة</small><b id="btc">--</b><small id="trend">--</small></div><div class="card metric"><small>اتساع سلبي</small><b id="breadth">--</b><small>العملات المتابعة</small></div></div>
 <div class="card"><div class="row"><b>منحنى مخاطر السوق</b><small>آخر 60 قياسًا • تحديث كل دقيقة</small></div><canvas id="marketChart" class="marketchart"></canvas><div class="row"><small>0% مخاطر منخفضة</small><small>100% مخاطر شديدة</small></div><div class="factors" id="factors">بانتظار البيانات</div></div>
 <div class="row"><div><h2>محافظ المحاكاة</h2><small id="updated">جارٍ تحديث بيانات المحافظ...</small></div><button class="btn primary" id="open">＋ إنشاء محفظة</button></div>
-<div class="card hide" id="form"><div class="row"><b>محفظة جديدة</b><button class="btn" id="close">إغلاق</button></div><div class="field"><label>اسم المحفظة</label><input id="name" value="محفظتي التجريبية"></div><div class="field"><label>رأس المال الافتراضي USDT</label><input id="capital" type="number" value="1000" min="10"></div><p><small>اختر حتى 15 عملة</small></p><div class="coins" id="coins"></div><p><button class="btn primary" id="create">إنشاء</button> <small id="msg"></small></p></div>
+<div class="card hide" id="form"><div class="row"><b>محفظة جديدة</b><button class="btn" id="close">إغلاق</button></div><div class="field"><label>اسم المحفظة</label><input id="name" value="محفظتي التجريبية"></div><div class="field"><label>رأس المال الافتراضي USDT</label><input id="capital" type="number" value="1000" min="10"></div><p><small>اختر من القائمة أو اكتب رموز العملات يدويًا — الحد الأقصى 15 عملة للمحفظة.</small></p><div class="coins" id="coins"></div><div class="field"><label>إضافة عملات أخرى (اختياري)</label><input id="customSymbols" placeholder="مثال: SUI, APT, NEAR, ARB"><small>اكتب الرموز مفصولة بفواصل أو مسافات. سيتم التحقق من وجود زوج العملة مقابل USDT على Bitget Spot.</small></div><p><button class="btn primary" id="create">إنشاء</button> <small id="msg"></small></p></div>
 <div id="portfolios"><div class="card">لم تنشئ محافظ بعد.</div></div><h2>آخر عمليات المحاكاة</h2><div class="card scroll"><table><thead><tr><th>الوقت</th><th>العملة</th><th>العملية</th><th>القيمة USDT</th></tr></thead><tbody id="trades"><tr><td colspan="4">لا توجد عمليات</td></tr></tbody></table></div></main><footer class="bottom">BalanceGuard Paper • Spot فقط • لا أوامر حقيقية</footer>
 <script>
 var C=['BTC','ETH','SOL','BNB','XRP','ADA','DOGE','LINK','AVAX','DOT','LTC','TRX','BCH','TON','SHIB'],D=null;
@@ -243,7 +243,7 @@ function load(){api('/api/dashboard').then(function(x){D=x;render()}).catch(func
 el('theme').onclick=function(){document.body.classList.toggle('light');localStorage.setItem('bg-theme',document.body.classList.contains('light')?'light':'dark')};if(localStorage.getItem('bg-theme')==='light')document.body.classList.add('light');
 el('coins').innerHTML=C.map(function(c,i){return '<label><input type="checkbox" value="'+c+'" '+(i<5?'checked':'')+'> '+c+'/USDT</label>'}).join('');
 el('open').onclick=function(){el('form').classList.remove('hide')};el('close').onclick=function(){el('form').classList.add('hide')};
-el('create').onclick=function(){var sy=Array.from(document.querySelectorAll('#coins input:checked')).map(function(x){return x.value});if(!sy.length||sy.length>15){el('msg').textContent='اختر من 1 إلى 15 عملة';return}api('/api/portfolios',{method:'POST',body:JSON.stringify({name:el('name').value,capital:Number(el('capital').value),symbols:sy})}).then(function(){el('form').classList.add('hide');load()}).catch(function(e){el('msg').textContent=e.message})};
+el('create').onclick=function(){var sy=Array.from(document.querySelectorAll('#coins input:checked')).map(function(x){return x.value});var extra=el('customSymbols').value.split(/[\\s,;]+/).map(function(x){return x.trim().toUpperCase().replace(/\\/USDT$/i,'')}).filter(Boolean);sy=Array.from(new Set(sy.concat(extra)));if(!sy.length||sy.length>15){el('msg').textContent='اختر أو أدخل من 1 إلى 15 عملة إجمالًا';return}api('/api/portfolios',{method:'POST',body:JSON.stringify({name:el('name').value,capital:Number(el('capital').value),symbols:sy})}).then(function(){el('form').classList.add('hide');load()}).catch(function(e){el('msg').textContent=e.message})};
 window.toggleP=function(id){api('/api/portfolios/'+id+'/toggle',{method:'POST'}).then(load).catch(function(e){alert(e.message)})};window.rebalanceP=function(id){api('/api/portfolios/'+id+'/rebalance',{method:'POST'}).then(load).catch(function(e){alert(e.message)})};window.finishP=function(id){if(!confirm('إنهاء هذه المحفظة؟ سيتم إيقاف التحديث وإعادة التوازن مع الاحتفاظ بالسجل.'))return;api('/api/portfolios/'+id+'/finish',{method:'POST'}).then(load).catch(function(e){alert(e.message)})};window.deleteP=function(id){if(!confirm('حذف المحفظة نهائيًا مع جميع أصولها وسجل عملياتها؟ لا يمكن التراجع.'))return;api('/api/portfolios/'+id+'/delete',{method:'POST'}).then(load).catch(function(e){alert(e.message)})};
 window.addEventListener('resize',function(){if(D)render()});load();setInterval(load,15000);
 </script></body></html>'''
@@ -268,9 +268,15 @@ class H(BaseHTTPRequestHandler):
         if not self.auth():return
         try:
             if self.path=="/api/portfolios":
-                x=self.body();cash=float(x.get("capital",0));sy=list(dict.fromkeys(str(s).upper() for s in x.get("symbols",[])))
+                x=self.body();cash=float(x.get("capital",0));sy=list(dict.fromkeys(str(s).strip().upper().replace("/USDT","") for s in x.get("symbols",[])))
                 if not 10<=cash<=100000000:return send(self,400,{"error":"رأس المال يجب أن يكون بين 10 و100,000,000 USDT"})
-                if not 1<=len(sy)<=15 or any(s not in COINS for s in sy):return send(self,400,{"error":"اختر من 1 إلى 15 عملة من القائمة"})
+                if not 1<=len(sy)<=15 or any(not s or not s.isalnum() or len(s)>20 for s in sy):return send(self,400,{"error":"أدخل من 1 إلى 15 رمز عملة صحيحًا"})
+                available=set(S["tickers"])
+                if not available:
+                    try: available=set(tickers())
+                    except Exception as e:return send(self,503,{"error":"تعذر التحقق من أزواج Bitget Spot الآن: "+str(e)[:100]})
+                missing=[s for s in sy if s not in available]
+                if missing:return send(self,400,{"error":"لا يوجد زوج Spot مقابل USDT لهذه العملات على Bitget أو الرمز غير صحيح: "+", ".join(missing)})
                 pid=str(uuid.uuid4())
                 with conn() as c:
                     c.execute("INSERT INTO portfolios VALUES(?,?,?,?,?,?)",(pid,str(x.get("name") or "محفظة تجريبية")[:32],cash,cash,1,stamp()))
