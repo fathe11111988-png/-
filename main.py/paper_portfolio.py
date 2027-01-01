@@ -114,7 +114,7 @@ def market_score(t,b):
     ]
     drivers=dict(S.get("drivers") or {})
     valid=[v for v in drivers.values() if isinstance(v,dict) and v.get("risk") is not None]
-    weights={"NASDAQ":1.2,"SPX":1.2,"DXY":1.1,"USDT.D":1.2,"VIX":1.0,"US10Y":0.8}
+    weights={"NASDAQ":1.2,"SPX":1.2,"DXY":1.1,"USDT.D":1.2,"VIX":1.0,"US10Y":0.8,"BTC_BOOK":1.0,"BTC_FUNDING":0.8}
     if len(valid)>=3:
         wsum=sum(weights.get(v.get("id"),1.0) for v in valid)
         macro=sum(float(v["risk"])*weights.get(v.get("id"),1.0) for v in valid)/max(wsum,1e-9)
@@ -162,6 +162,26 @@ def load_macro_drivers():
                 v=job.result(timeout=18); out[v["id"]]=v
             except Exception as e:
                 out[spec[0]]={"id":spec[0],"name":spec[2],"status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Yahoo Finance"}
+    try:
+        ob=fetch("https://api.bitget.com/api/v2/spot/market/orderbook?symbol=BTCUSDT&type=step0&limit=150").get("data",{})
+        asks=ob.get("asks",[]); bids=ob.get("bids",[])
+        mid=float(S.get("tickers",{}).get("BTC",{}).get("price") or 0)
+        bid_depth=sum(float(x[0])*float(x[1]) for x in bids if mid and float(x[0])>=mid*.99)
+        ask_depth=sum(float(x[0])*float(x[1]) for x in asks if mid and float(x[0])<=mid*1.01)
+        total_depth=bid_depth+ask_depth
+        if total_depth>0:
+            bid_share=bid_depth/total_depth*100
+            risk=max(0,min(100,50+(50-bid_share)*1.5))
+            out["BTC_BOOK"]={"id":"BTC_BOOK","name":"اختلال عمق دفتر BTC الفوري","value":round(bid_share,2),"change1h":None,"change24h":None,"risk":round(risk,1),"source":"Bitget Spot Order Book ±1%","updated":stamp(),"status":"متصل","note":"قيمة المؤشر نسبة عمق الشراء إلى إجمالي عمق الشراء والبيع"}
+    except Exception as e:
+        out["BTC_BOOK"]={"id":"BTC_BOOK","name":"دفتر أوامر BTC الفوري","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Bitget Spot"}
+    try:
+        f=fetch("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT")
+        funding=float(f.get("lastFundingRate") or 0)*100
+        risk=max(0,min(100,50+abs(funding)*1000))
+        out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"ازدحام التمويل في عقود BTC","value":round(funding,5),"change1h":None,"change24h":None,"risk":round(risk,1),"source":"Binance Futures Public API","updated":stamp(),"status":"متصل","note":"مقياس ازدحام/رافعة للمراقبة فقط، لا توجد أوامر Futures"}
+    except Exception as e:
+        out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"معدل تمويل BTC","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Binance Public API"}
     try:
         g=fetch("https://api.coingecko.com/api/v3/global").get("data",{})
         t=fetch("https://api.coingecko.com/api/v3/coins/tether?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false&sparkline=false").get("market_data",{})
