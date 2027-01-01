@@ -854,6 +854,181 @@ def run_ichimoku(raw, tf):
             report_ichimoku(tag+" TEST", test_trades)
 
 
+
+# ───────────── Supertrend + Daily VWAP: BTC Spot long-only backtest ─────────────
+STVWAP = {
+    "atr_len": 10, "factor": 3.0, "risk_fraction": 0.005,
+    "max_open": 1,
+}
+
+def supertrend_vwap_series(bars):
+    n = len(bars)
+    atr = _atr_series(bars, STVWAP["atr_len"])
+    st_line = [None] * n
+    direction = [0] * n  # +1 bullish, -1 bearish
+    upper, lower = [None] * n, [None] * n
+    vwap = [None] * n
+    day = None
+    cum_pv = cum_vol = 0.0
+    factor = STVWAP["factor"]
+
+    for i, b in enumerate(bars):
+        ts, high, low, close, volume = b[0], b[2], b[3], b[4], b[5]
+        utc_day = ts // 86400
+        if utc_day != day:
+            day, cum_pv, cum_vol = utc_day, 0.0, 0.0
+        typical = (high + low + close) / 3.0
+        cum_pv += typical * volume
+        cum_vol += volume
+        if cum_vol > 0:
+            vwap[i] = cum_pv / cum_vol
+
+        if atr[i] is None:
+            continue
+        mid = (high + low) / 2.0
+        basic_upper = mid + factor * atr[i]
+        basic_lower = mid - factor * atr[i]
+        if i == 0 or upper[i-1] is None or lower[i-1] is None:
+            upper[i], lower[i] = basic_upper, basic_lower
+            direction[i] = -1
+            st_line[i] = upper[i]
+            continue
+
+        prev_close = bars[i-1][4]
+        upper[i] = (basic_upper if basic_upper < upper[i-1] or prev_close > upper[i-1]
+                    else upper[i-1])
+        lower[i] = (basic_lower if basic_lower > lower[i-1] or prev_close < lower[i-1]
+                    else lower[i-1])
+        if direction[i-1] < 0:
+            direction[i] = 1 if close > upper[i] else -1
+        else:
+            direction[i] = -1 if close < lower[i] else 1
+        st_line[i] = lower[i] if direction[i] > 0 else upper[i]
+    return atr, st_line, direction, vwap
+
+
+def make_supertrend_vwap_trades(coin, bars, target_r, entry_mode):
+    atr, st_line, direction, vwap = supertrend_vwap_series(bars)
+    trades, i = [], 1
+    while i < len(bars)-2:
+        if any(x is None for x in (atr[i], st_line[i], st_line[i-1], vwap[i], vwap[i-1])):
+            i += 1
+            continue
+        close, prev_close = bars[i][4], bars[i-1][4]
+        if entry_mode == "FLIP":
+            trigger = direction[i] > 0 and direction[i-1] < 0
+        else:
+            trigger = (direction[i] > 0 and close > vwap[i] and
+                       prev_close <= vwap[i-1])
+        if not (trigger and close > vwap[i]):
+            i += 1
+            continue
+
+        entry_i = i+1
+        entry = bars[entry_i][1]
+        if entry <= 0 or bars[entry_i][0] < START:
+            i += 1
+            continue
+        initial_stop = st_line[i]
+        risk_distance = entry - initial_stop
+        # Skip entries where Supertrend is not a valid protective stop below entry.
+        if risk_distance <= 0 or risk_distance / entry > 0.04:
+            i += 1
+            continue
+        target = entry + target_r * risk_distance
+        exit_i = exit_price = None
+        reason = None
+        for j in range(entry_i, len(bars)-1):
+            # Dynamic Supertrend stop uses only the line known at this completed bar.
+            stop_j = st_line[j]
+            if direction[j] > 0 and stop_j is not None and bars[j][3] <= stop_j:
+                exit_i, exit_price, reason = j, min(bars[j][1], stop_j), "SUPERtrend_STOP"
+                break
+            if bars[j][3] <= initial_stop:
+                exit_i, exit_price, reason = j, min(bars[j][1], initial_stop), "INITIAL_STOP"
+                break
+            if bars[j][2] >= target:
+                exit_i, exit_price, reason = j, max(bars[j][1], target), "TARGET"
+                break
+            if direction[j] < 0:
+                exit_i, exit_price, reason = j+1, bars[j+1][1], "ST_FLIP"
+                break
+        if exit_i is None or exit_price is None or exit_price <= 0:
+            i += 1
+            continue
+        buy_at, sell_at = entry * (1+SLIP), exit_price * (1-SLIP)
+        net = sell_at/buy_at*(1-FEE)**2 - 1
+        risk = max(risk_distance/entry + 2*(FEE+SLIP), 0.003)
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price/entry-1, "net": net, "risk": risk,
+            "size": 0.0, "reason": reason, "rsi": 0,
+        })
+        i = exit_i
+    return trades
+
+
+def supertrend_vwap_portfolio(candidates):
+    selected, active = [], []
+    for trade in sorted(candidates, key=lambda x: (x["in"], x["coin"], x["out"])):
+        active = [x for x in active if x["out"] > trade["in"]]
+        if len(active) >= STVWAP["max_open"] or any(x["coin"] == trade["coin"] for x in active):
+            continue
+        trade["size"] = min(STVWAP["risk_fraction"]/max(trade["risk"], 1e-9),
+                            1.0/STVWAP["max_open"])
+        selected.append(trade)
+        active.append(trade)
+    return selected
+
+
+def report_supertrend_vwap(label, trades):
+    if not trades:
+        print(f"{label}: no closed trades", flush=True)
+        return
+    weighted = [t["size"]*t["net"] for t in trades]
+    gains = sum(x for x in weighted if x > 0)
+    losses = -sum(x for x in weighted if x < 0)
+    equity = peak = 1.0
+    max_dd = 0.0
+    for t in sorted(trades, key=lambda x: x["out"]):
+        equity *= 1.0 + t["size"]*t["net"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, 1.0-equity/peak)
+    pf = gains/losses if losses else float("inf")
+    win_rate = 100*sum(t["net"] > 0 for t in trades)/len(trades)
+    avg = 100*sum(weighted)/len(trades)
+    reasons = {}
+    for t in trades:
+        reasons[t["reason"]] = reasons.get(t["reason"], 0)+1
+    print(f"{label}: trades={len(trades)} win={win_rate:.1f}% avg_contribution={avg:+.3f}% "
+          f"PF_weighted={pf:.2f} account={100*(equity-1):+.2f}% maxDD={100*max_dd:.2f}% "
+          + " ".join(f"{k}={v}" for k,v in sorted(reasons.items())), flush=True)
+
+
+def run_supertrend_vwap(raw, tf):
+    print(f"\\n========== SUPERtrend + DAILY VWAP BTC SPOT: {tf}m ==========", flush=True)
+    print("SETTINGS: Supertrend ATR=10 factor=3; VWAP resets at UTC day; "
+          "entries: bullish Supertrend flip or VWAP reclaim while Supertrend bullish; "
+          "next-bar-open; targets=2R/2.5R; long-only; no live orders", flush=True)
+    pair = raw.get("BTC")
+    if not pair:
+        print("ST+VWAP: BTC data unavailable", flush=True)
+        return
+    bars = pair[0] if tf == 5 else pair[1]
+    for target_r in (2.0, 2.5):
+        for mode in ("FLIP", "VWAP_RECLAIM"):
+            candidates = make_supertrend_vwap_trades("BTC", bars, target_r, mode)
+            train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+            test = [t for t in candidates if t["in"] >= SPLIT]
+            all_selected = supertrend_vwap_portfolio([dict(t) for t in candidates])
+            train_selected = supertrend_vwap_portfolio([dict(t) for t in train])
+            test_selected = supertrend_vwap_portfolio([dict(t) for t in test])
+            tag = f"Supertrend+VWAP {mode} target={target_r:.1f}R {tf}m"
+            report_supertrend_vwap(tag+" ALL", all_selected)
+            report_supertrend_vwap(tag+" TRAIN", train_selected)
+            report_supertrend_vwap(tag+" TEST", test_selected)
+
+
 def run_backtest():
     print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
@@ -889,6 +1064,7 @@ def run_backtest():
         run_scalp_pro(raw, tf)
         run_divergence_hunter(raw, tf)
         run_ichimoku(raw, tf)
+        run_supertrend_vwap(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
