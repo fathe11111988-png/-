@@ -696,6 +696,164 @@ def run_divergence_hunter(raw, tf):
               flush=True)
 
 
+
+# ───────────── Ichimoku Cloud: BTC Spot long-only backtest ─────────────
+ICHIMOKU = {
+    "tenkan": 9, "kijun": 26, "senkou_b": 52, "displacement": 26,
+    "atr": 14, "stop_atr": 1.5, "risk_fraction": 0.005, "max_open": 1,
+}
+
+def _midpoint_hl(bars, length):
+    out = [None] * len(bars)
+    for i in range(length-1, len(bars)):
+        window = bars[i-length+1:i+1]
+        out[i] = (max(x[2] for x in window) + min(x[3] for x in window)) / 2.0
+    return out
+
+
+def ichimoku_series(bars):
+    """Ichimoku values aligned without lookahead: visible cloud at i is spans from i-displacement."""
+    n = len(bars)
+    tenkan = _midpoint_hl(bars, ICHIMOKU["tenkan"])
+    kijun = _midpoint_hl(bars, ICHIMOKU["kijun"])
+    span_a_raw = [None] * n
+    for i in range(n):
+        if tenkan[i] is not None and kijun[i] is not None:
+            span_a_raw[i] = (tenkan[i] + kijun[i]) / 2.0
+    span_b_raw = _midpoint_hl(bars, ICHIMOKU["senkou_b"])
+    displacement = ICHIMOKU["displacement"]
+    cloud_a, cloud_b = [None]*n, [None]*n
+    for i in range(displacement, n):
+        cloud_a[i] = span_a_raw[i-displacement]
+        cloud_b[i] = span_b_raw[i-displacement]
+    atr = _atr_series(bars, ICHIMOKU["atr"])
+    return tenkan, kijun, cloud_a, cloud_b, atr
+
+
+def make_ichimoku_trades(coin, bars, tf, target_r, use_chikou):
+    tenkan, kijun, cloud_a, cloud_b, atr = ichimoku_series(bars)
+    closes = [b[4] for b in bars]
+    trades, i = [], 1
+    while i < len(bars)-2:
+        vals = (tenkan[i], tenkan[i-1], kijun[i], kijun[i-1],
+                cloud_a[i], cloud_b[i], atr[i], kijun[i-1])
+        if any(x is None for x in vals):
+            i += 1
+            continue
+        cloud_top = max(cloud_a[i], cloud_b[i])
+        chikou_ok = (not use_chikou or
+                     (i >= ICHIMOKU["displacement"] and
+                      closes[i] > closes[i-ICHIMOKU["displacement"]]))
+        bullish_cross = _cross_over(tenkan[i-1], tenkan[i],
+                                    kijun[i-1], kijun[i])
+        above_cloud = closes[i] > cloud_top
+        kijun_rising = kijun[i] > kijun[i-1]
+        if not (bullish_cross and above_cloud and kijun_rising and chikou_ok):
+            i += 1
+            continue
+
+        entry_i = i+1
+        if bars[entry_i][0] < START or bars[entry_i][1] <= 0:
+            i += 1
+            continue
+        entry = bars[entry_i][1]
+        stop_distance = atr[i] * ICHIMOKU["stop_atr"]
+        stop = entry - stop_distance
+        target = entry + target_r * stop_distance
+        exit_i = exit_price = None
+        reason = None
+        for j in range(entry_i, len(bars)-1):
+            low, high = bars[j][3], bars[j][2]
+            if low <= stop:
+                exit_i, exit_price, reason = j, min(bars[j][1], stop), "STOP"
+                break
+            if high >= target:
+                exit_i, exit_price, reason = j, max(bars[j][1], target), "TARGET"
+                break
+            # Confirmed-bar trend failure; execute at next candle open.
+            if closes[j] < kijun[j]:
+                exit_i, exit_price, reason = j+1, bars[j+1][1], "KIJUN_LOSS"
+                break
+        if exit_i is None or exit_price is None or exit_price <= 0:
+            i += 1
+            continue
+        buy_at = entry * (1+SLIP)
+        sell_at = exit_price * (1-SLIP)
+        net = sell_at/buy_at*(1-FEE)**2 - 1
+        risk = max(stop_distance/entry + 2*(FEE+SLIP), 0.003)
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price/entry-1, "net": net, "risk": risk,
+            "size": 0.0, "reason": reason, "rsi": 0,
+        })
+        i = exit_i
+    return trades
+
+
+def ichimoku_portfolio(candidates):
+    selected, active = [], []
+    for trade in sorted(candidates, key=lambda x: (x["in"], x["coin"], x["out"])):
+        active = [x for x in active if x["out"] > trade["in"]]
+        if len(active) >= ICHIMOKU["max_open"] or any(x["coin"] == trade["coin"] for x in active):
+            continue
+        trade["size"] = min(ICHIMOKU["risk_fraction"]/max(trade["risk"], 1e-9),
+                            1.0/ICHIMOKU["max_open"])
+        selected.append(trade)
+        active.append(trade)
+    return selected
+
+
+def report_ichimoku(label, trades):
+    if not trades:
+        print(f"{label}: no closed trades", flush=True)
+        return
+    weighted = [t["size"]*t["net"] for t in trades]
+    gains = sum(x for x in weighted if x > 0)
+    losses = -sum(x for x in weighted if x <= 0)
+    equity = peak = 1.0
+    max_dd = 0.0
+    for t in sorted(trades, key=lambda x: x["out"]):
+        equity *= 1.0 + t["size"]*t["net"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, 1.0-equity/peak)
+    count = len(trades)
+    win_rate = 100*sum(t["net"] > 0 for t in trades)/count
+    avg_weighted = 100*sum(weighted)/count
+    pf = gains/losses if losses else float("inf")
+    reasons = {}
+    for t in trades:
+        reasons[t["reason"]] = reasons.get(t["reason"], 0)+1
+    print(f"{label}: trades={count} win={win_rate:.1f}% avg_contribution={avg_weighted:+.3f}% "
+          f"PF_weighted={pf:.2f} account={100*(equity-1):+.2f}% maxDD={100*max_dd:.2f}% "
+          + " ".join(f"{k}={v}" for k,v in sorted(reasons.items())), flush=True)
+
+
+def run_ichimoku(raw, tf):
+    print(f"\\n========== ICHIMOKU CLOUD BTC SPOT: {tf}m ==========", flush=True)
+    print("SETTINGS: Tenkan=9, Kijun=26, Senkou B=52, displacement=26; "
+          "visible cloud shifted correctly to avoid lookahead; buy on confirmed Tenkan/Kijun bullish cross "
+          "above cloud with rising Kijun; next-bar-open entry; ATR14 stop=1.5x; "
+          "targets=2R/2.5R; optional Chikou momentum filter; long-only, no live orders", flush=True)
+    coin = "BTC"
+    pair = raw.get(coin)
+    if not pair:
+        print("ICHIMOKU: BTC data unavailable", flush=True)
+        return
+    bars = pair[0] if tf == 5 else pair[1]
+    for target_r in (2.0, 2.5):
+        for use_chikou in (False, True):
+            candidates = make_ichimoku_trades(coin, bars, tf, target_r, use_chikou)
+            all_trades = ichimoku_portfolio([dict(t) for t in candidates])
+            train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+            test = [t for t in candidates if t["in"] >= SPLIT]
+            train_trades = ichimoku_portfolio([dict(t) for t in train])
+            test_trades = ichimoku_portfolio([dict(t) for t in test])
+            tag = f"Ichimoku target={target_r:.1f}R Chikou={'ON' if use_chikou else 'OFF'} {tf}m"
+            report_ichimoku(tag+" ALL", all_trades)
+            report_ichimoku(tag+" TRAIN", train_trades)
+            report_ichimoku(tag+" TEST", test_trades)
+
+
 def run_backtest():
     print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
@@ -730,6 +888,7 @@ def run_backtest():
         report(f"TEST ({DAYS-TRAIN_DAYS}d, independent portfolio)", selected_test)
         run_scalp_pro(raw, tf)
         run_divergence_hunter(raw, tf)
+        run_ichimoku(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
