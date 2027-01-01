@@ -129,21 +129,33 @@ def rebalance(pid,t,b,m):
         if not p or not p["active"]:return
         aa=c.execute("SELECT * FROM assets WHERE pid=?",(pid,)).fetchall()
         syms=[a["symbol"] for a in aa]
-        if not syms or any(s not in t or s not in b for s in syms):return
-        rr={s:asset_risk(s,t,b[s],m) for s in syms}
-        if any(v is None for v in rr.values()):return
-        equity=p["cash"]+sum(a["qty"]*t[a["symbol"]]["price"] for a in aa)
+        if not syms:return
+        equity=float(p["cash"])
+        for a in aa:
+            price=t.get(a["symbol"],{}).get("price") or a["last"] or 0
+            equity+=float(a["qty"])*price
         each=equity/len(syms); cash=float(p["cash"])
         for a in aa:
-            sym=a["symbol"]; price=t[sym]["price"]; r=rr[sym]; qty=float(a["qty"])
-            avg=float(a["avg"]);delta=each*r["exposure"]-qty*price
+            sym=a["symbol"]
+            if sym not in t:
+                c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("بيانات السعر غير متاحة",pid,sym))
+                continue
+            if sym not in b or not b[sym]:
+                c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("شموع العملة غير متاحة حاليًا",pid,sym))
+                continue
+            r=asset_risk(sym,t,b[sym],m)
+            if r is None:
+                c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("شموع غير كافية — نحتاج 55 شمعة مغلقة",pid,sym))
+                continue
+            price=t[sym]["price"]; qty=float(a["qty"]); avg=float(a["avg"])
+            delta=each*r["exposure"]-qty*price
             if abs(delta)<max(5,each*.025):
                 c.execute("UPDATE assets SET last=?,risk=?,exposure=?,state=? WHERE pid=? AND symbol=?",(price,r["score"],r["exposure"],r["state"],pid,sym));continue
             if delta>0:
                 spend=min(delta,cash/(1+FEE+SLIP))
                 if spend>=5:
                     fill=price*(1+SLIP); bought=spend/(fill*(1+FEE)); newqty=qty+bought
-                    avg=((qty*a["avg"])+(bought*fill*(1+FEE)))/newqty
+                    avg=((qty*avg)+(bought*fill*(1+FEE)))/newqty
                     cash-=spend
                     c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",(pid,sym,"BUY",bought,fill,spend,spend*FEE,"إعادة توازن تجريبية",stamp()))
                     qty=newqty
@@ -152,10 +164,10 @@ def rebalance(pid,t,b,m):
                 if sell*price>=5:
                     fill=price*(1-SLIP); notional=sell*fill; fee=notional*FEE;cash+=notional-fee;qty-=sell
                     c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",(pid,sym,"SELL",sell,fill,notional,fee,"إعادة توازن تجريبية",stamp()))
-                    avg=a["avg"] if qty>1e-12 else 0
-                else:avg=a["avg"]
+                    avg=avg if qty>1e-12 else 0
             c.execute("UPDATE assets SET qty=?,avg=?,last=?,risk=?,exposure=?,state=? WHERE pid=? AND symbol=?",(max(0,qty),avg,price,r["score"],r["exposure"],r["state"],pid,sym))
         c.execute("UPDATE portfolios SET cash=? WHERE id=?",(cash,pid))
+
 def engine():
     while True:
         try:
@@ -165,11 +177,12 @@ def engine():
                 syms=set(x[0] for x in c.execute("SELECT DISTINCT symbol FROM assets"))
             bars={"BTC":candles("BTC")}; syms.discard("BTC")
             def load(s):
-                try:return s,candles(s)
-                except:return s,None
+                try:return s,candles(s),None
+                except Exception as e:return s,None,str(e)
             with ThreadPoolExecutor(max_workers=8) as pool:
-                for s,b in pool.map(load,sorted(syms)):
+                for s,b,err in pool.map(load,sorted(syms)):
                     if b:bars[s]=b
+                    else:print("CANDLE_DATA_UNAVAILABLE",s,err or "empty response",flush=True)
             for pid in ids:
                 try:rebalance(pid,S["tickers"],bars,S["market"])
                 except Exception as e:print("REBALANCE_ERROR",pid,str(e),flush=True)
