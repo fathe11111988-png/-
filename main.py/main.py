@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 COINS = ("BTC ETH SOL XRP ADA TIA WLD NEAR STX ENA ICP APT FET HYPE LINK AVAX "
          "SUI HBAR ARB QNT TAO INJ ZRO ALGO LIT").split()
-DAYS, WARMUP = 365, 15
+DAYS, WARMUP = 5, 15  # evaluate the most recent 5 days; extra warmup is indicator history
 TIMEFRAMES = (5, 15)                      # minutes
 FEE, SLIP = 0.001, 0.0005                 # per side
 MIN_SCORE, STOP_ATR, MIN_RR, MAX_HOLD = 60, 0.5, 1.5, 24
@@ -19,7 +19,8 @@ PULL, SCORE_MIN, MAX_LEVELS, MERGE_ATR, BREAK_ATR = 0.85, 30, 20, 0.16, 0.10
 
 NOW = int(time.time() // 300 * 300)
 START = NOW - DAYS * 86400
-SPLIT = START + DAYS * 86400 * 2 // 3     # 8 months / 4 months
+TRAIN_DAYS = DAYS * 3 // 5  # 3 days train, 2 days out-of-sample test
+SPLIT = START + TRAIN_DAYS * 86400
 _lock, _next = threading.Lock(), [0.0]
 
 
@@ -283,9 +284,9 @@ def run_backtest():
     print("\n========== RESULTS (copy from here) ==========")
     for tf, trades in summary.items():
         print(f"\n--- {tf} minutes ---")
-        report("ALL  (12m)", trades)
-        report("TRAIN (8m)", [t for t in trades if t["in"] < SPLIT])
-        report("TEST  (4m)", [t for t in trades if t["in"] >= SPLIT])
+        report(f"ALL  ({DAYS}d)", trades)
+        report(f"TRAIN ({TRAIN_DAYS}d)", [t for t in trades if t["in"] < SPLIT])
+        report(f"TEST  ({DAYS - TRAIN_DAYS}d)", [t for t in trades if t["in"] >= SPLIT])
         per = {}
         for t in trades:
             if t["in"] >= SPLIT:
