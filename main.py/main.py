@@ -1181,10 +1181,10 @@ def make_ema_vwap_v2_trades(coin, bars, target_r, use_volume, use_no_chase):
     trend = _ema(closes, EMA_VWAP_V2["trend"])
     vol_avg = [None] * len(bars)
     length = EMA_VWAP_V2["volume_len"]
-    for i in range(length-1, len(bars)):
-        vol_avg[i] = sum(bars[k][5] for k in range(i-length+1, i+1)) / length
+    for i in range(length, len(bars)):
+        vol_avg[i] = sum(bars[k][5] for k in range(i-length, i)) / length
 
-    trades, i = [], 1
+    trades, i = [], EMA_VWAP_V2["slope_bars"]
     while i < len(bars)-2:
         vals = (fast[i], fast[i-1], slow[i], slow[i-1], atr[i],
                 vwap[i], trend[i], trend[i-EMA_VWAP_V2["slope_bars"]])
@@ -1284,6 +1284,128 @@ def run_ema_vwap_v2(raw, tf):
             report_ema_vwap(tag+" TEST", test_selected)
 
 
+
+
+# ───────────── Descending-channel breakout / ascending-channel breakdown ─────────────
+CHANNEL_CFG = {
+    "left": 3, "right": 3, "atr_len": 14, "emergency_stop_atr": 2.5,
+    "risk_fraction": 0.005, "max_open": 1,
+}
+
+def _channel_line(points, x):
+    if len(points) < 2:
+        return None
+    (x1, y1), (x2, y2) = points[-2], points[-1]
+    if x2 <= x1:
+        return None
+    slope = (y2-y1)/(x2-x1)
+    return y2 + slope*(x-x2), slope
+
+def _parallel_enough(s1, s2):
+    # Both boundaries must move in the same direction and have comparable slopes.
+    scale = max(abs(s1), abs(s2), 1e-12)
+    return s1*s2 > 0 and abs(s1-s2)/scale <= 1.25
+
+def make_channel_breakout_trades(coin, bars, pivot_width):
+    left = right = pivot_width
+    atr = _atr_series(bars, CHANNEL_CFG["atr_len"])
+    highs, lows, trades = [], [], []
+    i = max(2*pivot_width+1, CHANNEL_CFG["atr_len"]+1)
+    while i < len(bars)-2:
+        center = i-right
+        if center >= left and center+right < len(bars):
+            h = bars[center][2]
+            l = bars[center][3]
+            if all(h > bars[k][2] for k in range(center-left, center+right+1) if k != center):
+                highs.append((center, h))
+            if all(l < bars[k][3] for k in range(center-left, center+right+1) if k != center):
+                lows.append((center, l))
+
+        upper = _channel_line(highs, i)
+        lower = _channel_line(lows, i)
+        prev_upper = _channel_line(highs, i-1)
+        close = bars[i][4]
+        prev_close = bars[i-1][4]
+        entry_signal = False
+        if upper and lower and prev_upper:
+            u, us = upper
+            d, ds = lower
+            pu, _ = prev_upper
+            descending = us < 0 and ds < 0 and _parallel_enough(us, ds) and u > d
+            # Breakout must close beyond the upper regression boundary with a small ATR buffer.
+            entry_signal = (descending and prev_close <= pu and
+                            close > u + 0.05*(atr[i] or 0.0))
+
+        if not trades or trades[-1].get("closed", True):
+            if entry_signal and atr[i] and atr[i] > 0:
+                entry_i = i+1
+                entry = bars[entry_i][1]
+                if entry > 0 and bars[entry_i][0] >= START:
+                    stop_distance = CHANNEL_CFG["emergency_stop_atr"]*atr[i]
+                    stop = entry-stop_distance
+                    exit_i = exit_price = None
+                    reason = None
+                    # Build only from pivots confirmed by each current candle; no future pivots.
+                    for j in range(entry_i, len(bars)-1):
+                        c = j-right
+                        if c >= left and c+right < len(bars):
+                            ph, pl = bars[c][2], bars[c][3]
+                            if all(ph > bars[k][2] for k in range(c-left,c+right+1) if k != c):
+                                highs.append((c,ph))
+                            if all(pl < bars[k][3] for k in range(c-left,c+right+1) if k != c):
+                                lows.append((c,pl))
+                        # Emergency capital-protection stop is evaluated before channel exit.
+                        if bars[j][3] <= stop:
+                            exit_i, exit_price, reason = j, min(bars[j][1], stop), "EMERGENCY_ATR_STOP"
+                            break
+                        low_line = _channel_line(lows, j)
+                        prev_low_line = _channel_line(lows, j-1)
+                        if low_line and prev_low_line:
+                            lv, ls = low_line
+                            plv, _ = prev_low_line
+                            high_line = _channel_line(highs, j)
+                            if high_line:
+                                hv, hs = high_line
+                                rising = ls > 0 and hs > 0 and _parallel_enough(ls,hs) and hv > lv
+                                if rising and bars[j-1][4] >= plv and bars[j][4] < lv:
+                                    exit_i, exit_price, reason = j+1, bars[j+1][1], "ASCENDING_CHANNEL_BREAK"
+                                    break
+                    if exit_i is not None and exit_price and exit_price > 0:
+                        buy_at = entry*(1+SLIP)
+                        sell_at = exit_price*(1-SLIP)
+                        net = sell_at/buy_at*(1-FEE)**2-1
+                        risk = max(stop_distance/entry+2*(FEE+SLIP),0.003)
+                        trades.append({
+                            "coin":coin,"in":bars[entry_i][0],"out":bars[exit_i][0],
+                            "gross":exit_price/entry-1,"net":net,"risk":risk,
+                            "size":0.0,"reason":reason,"rsi":0,
+                        })
+                        i = exit_i
+                        continue
+        i += 1
+    return trades
+
+def run_channel_breakout(raw, tf):
+    print(f"\n========== DESCENDING CHANNEL BREAKOUT / ASCENDING CHANNEL EXIT BTC SPOT: {tf}m ==========",flush=True)
+    print("Pivot-confirmed parallel channel boundaries; buy after close above descending resistance; exit after close below rising support; next-bar-open execution; emergency ATR stop=2.5x; costs included; long-only; no live orders",flush=True)
+    pair = raw.get("BTC")
+    if not pair:
+        print("CHANNEL BREAKOUT: BTC data unavailable",flush=True)
+        return
+    bars = pair[0] if tf == 5 else pair[1]
+    for width in (3,5):
+        candidates = make_channel_breakout_trades("BTC",bars,width)
+        train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+        test = [t for t in candidates if t["in"] >= SPLIT]
+        all_selected = ema_vwap_v2_portfolio([dict(t) for t in candidates])
+        train_selected = ema_vwap_v2_portfolio([dict(t) for t in train])
+        test_selected = ema_vwap_v2_portfolio([dict(t) for t in test])
+        tag = f"ChannelBreakout pivot={width} {tf}m"
+        report_ema_vwap(tag+" ALL",all_selected)
+        report_ema_vwap(tag+" TRAIN",train_selected)
+        report_ema_vwap(tag+" TEST",test_selected)
+
+
 def run_backtest():
     print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
@@ -1322,6 +1444,7 @@ def run_backtest():
         run_supertrend_vwap(raw, tf)
         run_ema_vwap(raw, tf)
         run_ema_vwap_v2(raw, tf)
+        run_channel_breakout(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
