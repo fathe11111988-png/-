@@ -1316,9 +1316,11 @@ def make_channel_breakout_trades(coin, bars, pivot_width):
         if center >= left and center+right < len(bars):
             h = bars[center][2]
             l = bars[center][3]
-            if all(h > bars[k][2] for k in range(center-left, center+right+1) if k != center):
+            if (not any(p[0] == center for p in highs) and
+                    all(h > bars[k][2] for k in range(center-left, center+right+1) if k != center)):
                 highs.append((center, h))
-            if all(l < bars[k][3] for k in range(center-left, center+right+1) if k != center):
+            if (not any(p[0] == center for p in lows) and
+                    all(l < bars[k][3] for k in range(center-left, center+right+1) if k != center)):
                 lows.append((center, l))
 
         upper = _channel_line(highs, i)
@@ -1350,9 +1352,11 @@ def make_channel_breakout_trades(coin, bars, pivot_width):
                         c = j-right
                         if c >= left and c+right < len(bars):
                             ph, pl = bars[c][2], bars[c][3]
-                            if all(ph > bars[k][2] for k in range(c-left,c+right+1) if k != c):
+                            if (not any(p[0] == c for p in highs) and
+                                    all(ph > bars[k][2] for k in range(c-left,c+right+1) if k != c)):
                                 highs.append((c,ph))
-                            if all(pl < bars[k][3] for k in range(c-left,c+right+1) if k != c):
+                            if (not any(p[0] == c for p in lows) and
+                                    all(pl < bars[k][3] for k in range(c-left,c+right+1) if k != c)):
                                 lows.append((c,pl))
                         # Emergency capital-protection stop is evaluated before channel exit.
                         if bars[j][3] <= stop:
