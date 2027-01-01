@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 COINS = ("BTC ETH SOL XRP ADA TIA WLD NEAR STX ENA ICP APT FET HYPE LINK AVAX "
          "SUI HBAR ARB QNT TAO INJ ZRO ALGO LIT").split()
 
-DAYS, WARMUP = 10, 2
+DAYS, WARMUP = 90, 2
 FEE, SLIP = 0.001, 0.0005             # each side: 0.10% fee + 0.05% slippage
 MAX_OPEN, RISK = 3, 0.01
 NORMALIZATION_LENGTH = 100
