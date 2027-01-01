@@ -1,4 +1,4 @@
-"""Bitget Spot backtest: Pine v4 Supertrend, buy-only.
+"""Bitget Spot backtest: AlgoAlpha Smart Money Breakout Channels, buy-only.
 No live orders, no leverage, no short selling, no API keys required.
 """
 import json, math, os, threading, time, urllib.request
@@ -11,7 +11,10 @@ COINS = ("BTC ETH SOL XRP ADA TIA WLD NEAR STX ENA ICP APT FET HYPE LINK AVAX "
 DAYS, WARMUP = 10, 2
 FEE, SLIP = 0.001, 0.0005             # each side: 0.10% fee + 0.05% slippage
 MAX_OPEN, RISK = 3, 0.01
-SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER = 10, 3.0
+NORMALIZATION_LENGTH = 100
+BOX_DETECTION_LENGTH = 14
+STRONG_CLOSES_ONLY = True
+ALLOW_NESTED_CHANNELS = False
 
 NOW = int(time.time() // 300 * 300)
 START = NOW - DAYS * 86400
@@ -29,7 +32,7 @@ def get(url):
                 time.sleep(wait)
             _next[0] = time.time() + 0.11
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "spot-trend-pullback-backtest"})
+            req = urllib.request.Request(url, headers={"User-Agent": "spot-smart-money-breakout-backtest"})
             with urllib.request.urlopen(req, timeout=25) as response:
                 payload = json.load(response)
             if payload.get("code") != "00000":
@@ -87,87 +90,168 @@ def resample(bars, minutes):
     return out
 
 
-def true_ranges(bars):
-    out = []
-    for i, b in enumerate(bars):
-        prev = bars[i-1][4] if i else b[4]
-        out.append(max(b[2]-b[3], abs(b[2]-prev), abs(b[3]-prev)))
+def _rolling_stdev(values, length):
+    out = [None] * len(values)
+    for i in range(length - 1, len(values)):
+        window = values[i-length+1:i+1]
+        if any(x is None for x in window):
+            continue
+        mean = sum(window) / length
+        out[i] = math.sqrt(sum((x-mean)**2 for x in window) / length)
     return out
 
 
-def supertrend(bars, period=10, multiplier=3.0, change_atr=True):
-    """Pine Script v4 Supertrend port; default ATR is Wilder's RMA."""
+def _cross_over(a_prev, a_now, b_prev, b_now):
+    return (a_prev is not None and a_now is not None and
+            b_prev is not None and b_now is not None and
+            a_now > b_now and a_prev <= b_prev)
+
+
+def _cross_under(a_prev, a_now, b_prev, b_now):
+    return (a_prev is not None and a_now is not None and
+            b_prev is not None and b_now is not None and
+            a_now < b_now and a_prev >= b_prev)
+
+
+def smart_money_breakouts(bars):
+    """
+    Port of AlgoAlpha Smart Money Breakout Channels signal logic.
+    Visual-only volume delta/gauge is intentionally omitted: it does not
+    participate in channel creation or bullish/bearish breakout conditions.
+    Signals are evaluated on completed candles only.
+    """
     n = len(bars)
-    tr = true_ranges(bars)
-    atr = [None] * n
-    if change_atr:
-        if n >= period:
-            atr[period-1] = sum(tr[:period]) / period
-            for i in range(period, n):
-                atr[i] = (atr[i-1] * (period-1) + tr[i]) / period
-    else:
-        for i in range(period-1, n):
-            atr[i] = sum(tr[i-period+1:i+1]) / period
-    upper, lower, direction = [None]*n, [None]*n, [1]*n
+    if n == 0:
+        return [], [], []
+
+    # Pine: lowest(low, 100), highest(high, 100), normalized close.
+    normalized = [None] * n
     for i, b in enumerate(bars):
-        if atr[i] is None:
+        lo_i = max(0, i - NORMALIZATION_LENGTH + 1)
+        lows = [x[3] for x in bars[lo_i:i+1]]
+        highs = [x[2] for x in bars[lo_i:i+1]]
+        lo, hi = min(lows), max(highs)
+        if hi > lo:
+            normalized[i] = (b[4] - lo) / (hi - lo)
+
+    vol = _rolling_stdev(normalized, 14)
+    upper, lower = [None] * n, [None] * n
+    lookback = BOX_DETECTION_LENGTH + 1
+
+    # Pine highestbars/lowestbars return a negative bars-ago offset.
+    for i in range(n):
+        lo_i = max(0, i - lookback + 1)
+        window = vol[lo_i:i+1]
+        valid = [(j, x) for j, x in enumerate(window) if x is not None]
+        if not valid:
             continue
-        src = (b[2] + b[3]) / 2.0
-        raw_up, raw_dn = src-multiplier*atr[i], src+multiplier*atr[i]
-        prev_up = upper[i-1] if i and upper[i-1] is not None else raw_up
-        prev_dn = lower[i-1] if i and lower[i-1] is not None else raw_dn
-        upper[i] = max(raw_up, prev_up) if i and bars[i-1][4] > prev_up else raw_up
-        lower[i] = min(raw_dn, prev_dn) if i and bars[i-1][4] < prev_dn else raw_dn
-        prev_dir = direction[i-1] if i else 1
-        if prev_dir == -1 and b[4] > prev_dn:
-            direction[i] = 1
-        elif prev_dir == 1 and b[4] < prev_up:
-            direction[i] = -1
+        max_j, max_v = max(valid, key=lambda z: (z[1], z[0]))
+        min_j, min_v = min(valid, key=lambda z: (z[1], -z[0]))
+        max_offset = max_j - (len(window) - 1)
+        min_offset = min_j - (len(window) - 1)
+        upper[i] = (max_offset + BOX_DETECTION_LENGTH) / BOX_DETECTION_LENGTH
+        lower[i] = (min_offset + BOX_DETECTION_LENGTH) / BOX_DETECTION_LENGTH
+
+    bullish = [False] * n
+    bearish = [False] * n
+    bull_width = [0.0] * n
+
+    since_reset = None
+    range_high = range_low = None
+    channels = []
+
+    for i, b in enumerate(bars):
+        cross_reset = i > 0 and _cross_over(
+            lower[i-1], lower[i], upper[i-1], upper[i]
+        )
+        if cross_reset:
+            since_reset = 0
+            range_high, range_low = b[2], b[3]
+        elif since_reset is None:
+            range_high, range_low = b[2], b[3]
         else:
-            direction[i] = prev_dir
-    return direction, upper, lower
+            since_reset += 1
+            range_high = max(range_high, b[2])
+            range_low = min(range_low, b[3])
+
+        duration = max((since_reset if since_reset is not None else 0), 1)
+
+        channel_cross = i > 0 and _cross_over(
+            upper[i-1], upper[i], lower[i-1], lower[i]
+        )
+        if channel_cross and duration > 10 and range_high is not None:
+            top, bottom = range_high, range_low
+            # Nested Channels=false: reject a channel that overlaps an
+            # already-active channel, matching f_can_create().
+            can_create = True
+            if not ALLOW_NESTED_CHANNELS:
+                for ch in channels:
+                    if top > ch["bottom"] and bottom < ch["top"]:
+                        can_create = False
+                        break
+            if can_create and top > bottom:
+                channels.append({"top": top, "bottom": bottom})
+
+        if channels:
+            remaining = []
+            body_price = (b[4] + b[1]) / 2.0 if STRONG_CLOSES_ONLY else b[4]
+            for ch in channels:
+                if body_price > ch["top"]:
+                    bullish[i] = True
+                    bull_width[i] = max(bull_width[i], ch["top"] - ch["bottom"])
+                elif body_price < ch["bottom"]:
+                    bearish[i] = True
+                else:
+                    remaining.append(ch)
+            channels = remaining
+
+    return bullish, bearish, bull_width
 
 
-def make_trades(coin, bars, tf, period=10, multiplier=3.0):
-    direction, upper, lower = supertrend(bars, period, multiplier, True)
+def make_trades(coin, bars, tf):
+    bullish, bearish, bull_width = smart_money_breakouts(bars)
     trades = []
-    i = max(period, 1)
-    while i < len(bars)-2:
-        if direction[i] == 1 and direction[i-1] == -1:
-            entry_i = i + 1
-            if bars[entry_i][0] < START:
-                i += 1
-                continue
-            entry = bars[entry_i][1]
-            stop_line = upper[i]
-            if stop_line is None or stop_line >= entry:
-                i += 1
-                continue
-            exit_i = None
-            for j in range(entry_i, len(bars)-1):
-                if direction[j] == -1 and direction[j-1] == 1:
-                    exit_i = j + 1
-                    break
-            if exit_i is None:
-                i += 1
-                continue
-            exit_price = bars[exit_i][1]
-            if exit_price <= 0:
-                i += 1
-                continue
-            buy_at, sell_at = entry*(1+SLIP), exit_price*(1-SLIP)
-            net = sell_at/buy_at*(1-FEE)**2 - 1
-            trades.append({
-                "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
-                "gross": exit_price/entry-1, "net": net,
-                "risk": (entry-stop_line)/entry + 2*(FEE+SLIP),
-                "rr": 0, "reason": "SUPERTREND_EXIT", "rsi": 0
-            })
-            i = exit_i
-        else:
+    i = 0
+    while i < len(bars) - 2:
+        if not bullish[i]:
             i += 1
-    return trades
+            continue
 
+        entry_i = i + 1
+        if bars[entry_i][0] < START:
+            i += 1
+            continue
+        entry = bars[entry_i][1]
+        if entry <= 0:
+            i += 1
+            continue
+
+        exit_i = None
+        for j in range(entry_i, len(bars) - 1):
+            if bearish[j]:
+                exit_i = j + 1
+                break
+        if exit_i is None:
+            i += 1
+            continue
+
+        exit_price = bars[exit_i][1]
+        if exit_price <= 0:
+            i += 1
+            continue
+
+        buy_at, sell_at = entry * (1 + SLIP), exit_price * (1 - SLIP)
+        net = sell_at / buy_at * (1 - FEE)**2 - 1
+        channel_risk = bull_width[i] / entry if bull_width[i] > 0 else 0.01
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price / entry - 1, "net": net,
+            "risk": max(channel_risk + 2*(FEE+SLIP), 0.003),
+            "rr": 0, "reason": "BEARISH_CHANNEL_BREAKOUT", "rsi": 0
+        })
+        i = exit_i
+
+    return trades
 
 def portfolio(candidates):
     selected, active = [], []
@@ -206,8 +290,8 @@ def report(label, trades):
 
 
 def run_backtest():
-    print(f"STRATEGY=Supertrend Buy-Only | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
-    print(f"SETTINGS: Pine v4 ATR Period={SUPERTREND_PERIOD}, Multiplier={SUPERTREND_MULTIPLIER}, Change ATR=true (Wilder RMA); buy on confirmed flip up, exit on confirmed flip down; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
+    print(f"STRATEGY=AlgoAlpha Smart Money Breakout Channels Buy-Only | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
+    print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
     print(f"Downloading Bitget Spot candles for {len(COINS)} coins...", flush=True)
     with ThreadPoolExecutor(6) as pool:
         raw = dict(pool.map(fetch, COINS))
@@ -221,9 +305,9 @@ def run_backtest():
         candidates = []
         for coin, pair in raw.items():
             bars = pair[0] if tf == 5 else pair[1]
-            if len(bars) < SUPERTREND_PERIOD + 5:
+            if len(bars) < NORMALIZATION_LENGTH + BOX_DETECTION_LENGTH + 20:
                 continue
-            coin_trades = make_trades(coin, bars, tf, SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER)
+            coin_trades = make_trades(coin, bars, tf)
             candidates.extend(coin_trades)
             print(f"{coin} {tf}m: {len(coin_trades)} completed buy/sell cycles", flush=True)
         selected = portfolio(candidates)
@@ -241,7 +325,7 @@ def run_backtest():
     print("All results are simulated; no live orders were sent.", flush=True)
 
 
-_STATUS = {"state": "starting", "message": "Starting Supertrend backtest", "error": None}
+_STATUS = {"state": "starting", "message": "Starting Smart Money Breakout Channels backtest", "error": None}
 _STATUS_LOCK = threading.Lock()
 
 
@@ -262,7 +346,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def _run_background():
     with _STATUS_LOCK:
-        _STATUS.update(state="running", message="Downloading data and running Supertrend tests", error=None)
+        _STATUS.update(state="running", message="Downloading data and running Smart Money Breakout Channels tests", error=None)
     try:
         run_backtest()
         with _STATUS_LOCK:
