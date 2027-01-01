@@ -526,6 +526,177 @@ def run_scalp_pro(raw, tf):
     print("SCALP PRO EXPERT TEST exits: " + (", ".join(f"{k}={v}" for k,v in sorted(counts.items())) if counts else "none"), flush=True)
 
 
+
+# ───────────── Divergence Hunter: confirmed RSI divergences ─────────────
+DIVERGENCE = {
+    "rsi_len": 14, "left": 3, "right": 3,
+    "entry_ema": 9, "trend_ema": 200, "atr": 14,
+    "stop_atr": 1.5, "target_r": 2.5,
+    "risk_fraction": 0.005, "max_open": 3,
+}
+
+def divergence_signals(bars):
+    """Return confirmed regular/hidden bullish and bearish RSI divergence events.
+    A pivot at p is only emitted at p+right, so no future bars are used early.
+    """
+    n = len(bars)
+    closes = [b[4] for b in bars]
+    rsi = _rsi_series(closes, DIVERGENCE["rsi_len"])
+    ema = _ema(closes, DIVERGENCE["entry_ema"])
+    atr = _atr_series(bars, DIVERGENCE["atr"])
+    events = {"regular": [False]*n, "hidden": [False]*n,
+              "bearish": [False]*n}
+    lows, highs = [], []
+    left, right = DIVERGENCE["left"], DIVERGENCE["right"]
+
+    for i in range(left + right, n):
+        p = i - right
+        if rsi[p] is None or atr[i] is None or ema[i] is None:
+            continue
+        low_window = [bars[k][3] for k in range(p-left, p+right+1)]
+        high_window = [bars[k][2] for k in range(p-left, p+right+1)]
+        is_low = bars[p][3] == min(low_window) and low_window.count(min(low_window)) == 1
+        is_high = bars[p][2] == max(high_window) and high_window.count(max(high_window)) == 1
+
+        if is_low:
+            if lows:
+                prev_p, prev_price, prev_rsi = lows[-1]
+                price, oscillator = bars[p][3], rsi[p]
+                if price < prev_price and oscillator > prev_rsi:
+                    events["regular"][i] = True
+                elif price > prev_price and oscillator < prev_rsi:
+                    events["hidden"][i] = True
+            lows.append((p, bars[p][3], rsi[p]))
+
+        if is_high:
+            if highs:
+                prev_p, prev_price, prev_rsi = highs[-1]
+                if bars[p][2] > prev_price and rsi[p] < prev_rsi:
+                    events["bearish"][i] = True
+            highs.append((p, bars[p][2], rsi[p]))
+
+    return events, ema, atr, rsi
+
+
+def _hourly_trend_map(bars, hourly_bars):
+    """Map each lower-timeframe bar to the latest fully closed 1h EMA value."""
+    hclose = [b[4] for b in hourly_bars]
+    hema = _ema(hclose, DIVERGENCE["trend_ema"])
+    out, j, latest = [], 0, None
+    for b in bars:
+        close_time = b[0] + (bars[1][0]-bars[0][0] if len(bars) > 1 else 300)
+        while j < len(hourly_bars) and hourly_bars[j][0] + 3600 <= close_time:
+            latest = hema[j]
+            j += 1
+        out.append(latest)
+    return out
+
+
+def make_divergence_trades(coin, bars, hourly_bars, variant, use_trend):
+    events, ema, atr, rsi = divergence_signals(bars)
+    trend = _hourly_trend_map(bars, hourly_bars)
+    trades = []
+    i = 0
+    while i < len(bars)-2:
+        signal = events["regular"][i] if variant == "regular" else (
+            events["hidden"][i] if variant == "hidden" else
+            (events["regular"][i] or events["hidden"][i]))
+        if not signal or ema[i] is None or atr[i] is None:
+            i += 1
+            continue
+        # Confirmation must occur on the divergence-confirmation candle itself.
+        if bars[i][4] <= ema[i] or (use_trend and
+                (trend[i] is None or bars[i][4] <= trend[i])):
+            i += 1
+            continue
+        entry_i = i + 1
+        if bars[entry_i][0] < START or bars[entry_i][1] <= 0:
+            i += 1
+            continue
+        entry = bars[entry_i][1]
+        stop_distance = atr[i] * DIVERGENCE["stop_atr"]
+        stop = entry - stop_distance
+        target = entry + stop_distance * DIVERGENCE["target_r"]
+        exit_i = exit_price = None
+        reason = None
+        for j in range(entry_i, len(bars)-1):
+            low, high = bars[j][3], bars[j][2]
+            # Conservative collision rule: stop wins if stop and target touch together.
+            if low <= stop:
+                exit_i, exit_price, reason = j, min(bars[j][1], stop), "STOP"
+                break
+            if high >= target:
+                exit_i, exit_price, reason = j, max(bars[j][1], target), "TARGET"
+                break
+            if events["bearish"][j] and bars[j][4] < ema[j]:
+                exit_i, exit_price, reason = j+1, bars[j+1][1], "BEARISH_DIVERGENCE"
+                break
+        if exit_i is None or exit_price is None or exit_price <= 0:
+            i += 1
+            continue
+        buy_at = entry * (1 + SLIP)
+        sell_at = exit_price * (1 - SLIP)
+        net = sell_at / buy_at * (1 - FEE)**2 - 1
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price/entry-1, "net": net,
+            "risk": max(stop_distance/entry + 2*(FEE+SLIP), 0.003),
+            "size": 0.0, "reason": reason, "rsi": rsi[i] or 0,
+        })
+        i = exit_i
+    return trades
+
+
+def divergence_portfolio(candidates):
+    """Deterministic, non-overlapping portfolio with capped concurrent risk."""
+    selected, active = [], []
+    # Stable alphabetical tie-break avoids dependence on COINS declaration order.
+    for trade in sorted(candidates, key=lambda x: (x["in"], x["coin"], x["out"])):
+        active = [x for x in active if x["out"] > trade["in"]]
+        if len(active) >= DIVERGENCE["max_open"] or any(
+                x["coin"] == trade["coin"] for x in active):
+            continue
+        trade["size"] = min(DIVERGENCE["risk_fraction"] /
+                            max(trade["risk"], 1e-9), 1.0/DIVERGENCE["max_open"])
+        selected.append(trade)
+        active.append(trade)
+    return selected
+
+
+def run_divergence_hunter(raw, tf):
+    print(f"\n========== DIVERGENCE HUNTER SPOT: {tf}m ==========", flush=True)
+    print("SETTINGS: RSI=14, pivots=3/3 confirmed, EMA9 entry confirmation, "
+          "1h EMA200 trend filter variants, ATR14 stop=1.5x, target=2.5R; "
+          "Spot long-only; next-candle open; fees/slippage included; no live orders",
+          flush=True)
+    hourly = {coin: resample(pair[0], 60) for coin, pair in raw.items() if pair[0]}
+    variants = (("regular", False), ("hidden", False), ("combined", False),
+                ("regular", True), ("hidden", True), ("combined", True))
+    for variant, use_trend in variants:
+        candidates = []
+        for coin, pair in raw.items():
+            bars = pair[0] if tf == 5 else pair[1]
+            if len(bars) < 260 or len(hourly.get(coin, [])) < 220:
+                continue
+            candidates.extend(make_divergence_trades(
+                coin, bars, hourly[coin], variant, use_trend))
+        all_trades = divergence_portfolio([dict(t) for t in candidates])
+        train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+        test = [t for t in candidates if t["in"] >= SPLIT]
+        train_trades = divergence_portfolio([dict(t) for t in train])
+        test_trades = divergence_portfolio([dict(t) for t in test])
+        suffix = f"{variant.upper()} trend1h={'ON' if use_trend else 'OFF'}"
+        report(f"DIVERGENCE {suffix} ALL {tf}m", all_trades)
+        report(f"DIVERGENCE {suffix} TRAIN {tf}m", train_trades)
+        report(f"DIVERGENCE {suffix} TEST {tf}m", test_trades)
+        reasons = {}
+        for t in test_trades:
+            reasons[t["reason"]] = reasons.get(t["reason"], 0) + 1
+        print("DIVERGENCE TEST exits " + suffix + ": " +
+              (", ".join(f"{k}={v}" for k, v in sorted(reasons.items())) if reasons else "none"),
+              flush=True)
+
+
 def run_backtest():
     print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
@@ -559,6 +730,7 @@ def run_backtest():
         report(f"TRAIN ({TRAIN_DAYS}d, closed before split)", selected_train)
         report(f"TEST ({DAYS-TRAIN_DAYS}d, independent portfolio)", selected_test)
         run_scalp_pro(raw, tf)
+        run_divergence_hunter(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
