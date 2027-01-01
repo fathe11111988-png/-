@@ -1,0 +1,254 @@
+"""BalanceGuard Paper: multi-portfolio Spot risk monitor. Paper-only; no live orders."""
+import os, json, time, math, sqlite3, threading, uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+from concurrent.futures import ThreadPoolExecutor
+
+DB = os.environ.get("DB_PATH", "/data/paper_portfolio.db")
+if not os.path.isdir(os.path.dirname(DB) or "."):
+    DB = os.path.join(os.path.dirname(__file__), "paper_portfolio.db")
+FEE, SLIP, MAX_COINS, REFRESH = .001, .0005, 15, 60
+COINS = ["BTC","ETH","SOL","BNB","XRP","ADA","DOGE","LINK","AVAX","DOT","LTC","TRX","BCH","TON","SHIB"]
+S = {"tickers":{}, "market":None, "updated":0, "error":None, "confidence":0}
+LOCK = threading.RLock()
+
+def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def conn():
+    c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA foreign_keys=ON"); return c
+def init():
+    os.makedirs(os.path.dirname(DB) or ".",exist_ok=True)
+    with conn() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS portfolios(id TEXT PRIMARY KEY,name TEXT,initial_cash REAL,cash REAL,active INTEGER,created TEXT);
+        CREATE TABLE IF NOT EXISTS assets(pid TEXT,symbol TEXT,qty REAL DEFAULT 0,avg REAL DEFAULT 0,last REAL DEFAULT 0,risk REAL,exposure REAL DEFAULT 0,state TEXT DEFAULT 'بانتظار البيانات',PRIMARY KEY(pid,symbol),FOREIGN KEY(pid) REFERENCES portfolios(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY AUTOINCREMENT,pid TEXT,symbol TEXT,side TEXT,qty REAL,price REAL,notional REAL,fee REAL,reason TEXT,created TEXT);
+        CREATE INDEX IF NOT EXISTS trades_pid ON trades(pid,id DESC);
+        """)
+def fetch(url):
+    req=Request(url,headers={"User-Agent":"BalanceGuard-Paper/1.0","Accept":"application/json"})
+    with urlopen(req,timeout=12) as r: return json.loads(r.read().decode())
+def tickers():
+    x=fetch("https://api.bitget.com/api/v2/spot/market/tickers")
+    if x.get("code")!="00000": raise RuntimeError("Bitget ticker API error")
+    out={}
+    for a in x.get("data",[]):
+        sym=a.get("symbol","")
+        if not sym.endswith("USDT"): continue
+        try:
+            p=float(a.get("lastPr") or 0)
+            if p>0: out[sym[:-4]]={"price":p,"change":float(a.get("change24h") or 0)*100,"volume":float(a.get("usdtVolume") or 0)}
+        except: pass
+    if not out: raise RuntimeError("No usable Bitget spot tickers")
+    return out
+def candles(sym):
+    x=fetch("https://api.bitget.com/api/v2/spot/market/candles?symbol="+sym+"USDT&granularity=1h&limit=220")
+    if x.get("code")!="00000": raise RuntimeError("Bitget candle API error: "+sym)
+    out=[]; now=int(time.time()*1000)
+    for r in x.get("data",[]):
+        try:
+            ts=int(r[0])
+            if ts+3600000<=now: out.append([ts,float(r[1]),float(r[2]),float(r[3]),float(r[4]),float(r[5])])
+        except: pass
+    return sorted(out,key=lambda z:z[0])
+def ema(v,n):
+    if len(v)<n:return None
+    a=2/(n+1); z=sum(v[:n])/n
+    for q in v[n:]:z=a*q+(1-a)*z
+    return z
+def stats(b):
+    if len(b)<55:return None
+    c=[x[4] for x in b]; tr=[]
+    for i,x in enumerate(b[-15:]):
+        prev=b[-16+i][4]
+        tr.append(max(x[2]-x[3],abs(x[2]-prev),abs(x[3]-prev)))
+    return {"close":c[-1],"e20":ema(c,20),"e50":ema(c,50),"atr":sum(tr)/15/c[-1]*100}
+def risk_label(s): return "طبيعي" if s<30 else "حذر" if s<50 else "خطر مرتفع" if s<70 else "خطر شديد"
+def exposure(s): return (1,"دخول كامل") if s<30 else (.6,"احتفاظ حذر") if s<50 else (.25,"احتفاظ بسيط") if s<70 else (0,"خروج كامل")
+def market_score(t,b):
+    z=stats(b)
+    if not z or "BTC" not in t: raise RuntimeError("BTC candles/ticker unavailable")
+    s=0; why=[]; ch=t["BTC"]["change"]
+    if z["close"]<z["e50"]:s+=18;why.append("BTC أسفل EMA50")
+    if z["close"]<z["e20"]:s+=10;why.append("BTC أسفل EMA20")
+    if ch<=-4:s+=22;why.append("هبوط BTC اليومي تجاوز 4%")
+    elif ch<=-2:s+=12;why.append("أداء BTC سلبي")
+    elif ch<0:s+=5;why.append("BTC سلبي خلال 24 ساعة")
+    vals=[t[c]["change"] for c in COINS if c in t]
+    breadth=sum(v<0 for v in vals)/max(1,len(vals))*100
+    if breadth>=75:s+=25;why.append("ضعف واسع في السوق")
+    elif breadth>=60:s+=16;why.append("أغلب العملات تحت ضغط")
+    elif breadth>=50:s+=8;why.append("اتساع السوق مختلط")
+    if z["atr"]>=3:s+=25;why.append("تقلب BTC مرتفع جدًا")
+    elif z["atr"]>=2:s+=15;why.append("تقلب BTC مرتفع")
+    elif z["atr"]>=1.2:s+=7;why.append("تقلب BTC ملحوظ")
+    s=min(100,s)
+    return {"score":s,"label":risk_label(s),"breadth":round(breadth,1),"btcChange":round(ch,2),"atr":round(z["atr"],2),"trend":"صاعد" if z["close"]>z["e50"] and z["e20"]>z["e50"] else "ضعيف / هابط","factors":why}
+def asset_risk(sym,t,b,m):
+    z=stats(b)
+    if not z:return None
+    s=0; why=[]
+    if z["close"]<z["e50"]:s+=25;why.append("أسفل EMA50")
+    if z["close"]<z["e20"]:s+=15;why.append("أسفل EMA20")
+    if t[sym]["change"]<=-5:s+=25;why.append("هبوط يومي قوي")
+    elif t[sym]["change"]<=-2:s+=15;why.append("أداء يومي سلبي")
+    elif t[sym]["change"]<0:s+=7;why.append("تراجع يومي")
+    if z["atr"]>=3:s+=20;why.append("تقلب مرتفع")
+    elif z["atr"]>=2:s+=10;why.append("تقلب ملحوظ")
+    score=max(s,m["score"]); e,label=exposure(score)
+    return {"score":score,"exposure":e,"state":label,"reasons":why}
+def refresh():
+    t=tickers(); b=candles("BTC"); m=market_score(t,b)
+    with LOCK:S.update(tickers=t,market=m,updated=time.time(),error=None,confidence=100)
+def portfolio(pid):
+    with conn() as c:
+        p=c.execute("SELECT * FROM portfolios WHERE id=?",(pid,)).fetchone()
+        if not p:return None
+        aa=c.execute("SELECT * FROM assets WHERE pid=? ORDER BY symbol",(pid,)).fetchall()
+        tt=c.execute("SELECT * FROM trades WHERE pid=? ORDER BY id DESC LIMIT 15",(pid,)).fetchall()
+    t=S["tickers"]; assets=[]; equity=float(p["cash"]); invested=0
+    for a in aa:
+        price=t.get(a["symbol"],{}).get("price") or a["last"]; value=a["qty"]*price
+        equity+=value;invested+=value
+        assets.append({"symbol":a["symbol"],"qty":a["qty"],"avg":a["avg"],"price":price,"value":value,"pnl":(price-a["avg"])*a["qty"],"risk":a["risk"],"exposure":a["exposure"],"state":a["state"]})
+    return {"id":p["id"],"name":p["name"],"cash":p["cash"],"initial":p["initial_cash"],"equity":equity,"invested":invested,"pnl":equity-p["initial_cash"],"pnlPct":(equity/p["initial_cash"]-1)*100,"active":bool(p["active"]),"assets":assets,"trades":[dict(x) for x in tt]}
+def rebalance(pid,t,b,m):
+    with conn() as c:
+        p=c.execute("SELECT * FROM portfolios WHERE id=?",(pid,)).fetchone()
+        if not p or not p["active"]:return
+        aa=c.execute("SELECT * FROM assets WHERE pid=?",(pid,)).fetchall()
+        syms=[a["symbol"] for a in aa]
+        if not syms or any(s not in t or s not in b for s in syms):return
+        rr={s:asset_risk(s,t,b[s],m) for s in syms}
+        if any(v is None for v in rr.values()):return
+        equity=p["cash"]+sum(a["qty"]*t[a["symbol"]]["price"] for a in aa)
+        each=equity/len(syms); cash=float(p["cash"])
+        for a in aa:
+            sym=a["symbol"]; price=t[sym]["price"]; r=rr[sym]; qty=float(a["qty"])
+            delta=each*r["exposure"]-qty*price
+            if abs(delta)<max(5,each*.025):
+                c.execute("UPDATE assets SET last=?,risk=?,exposure=?,state=? WHERE pid=? AND symbol=?",(price,r["score"],r["exposure"],r["state"],pid,sym));continue
+            if delta>0:
+                spend=min(delta,cash/(1+FEE+SLIP))
+                if spend>=5:
+                    fill=price*(1+SLIP); bought=spend/(fill*(1+FEE)); newqty=qty+bought
+                    avg=((qty*a["avg"])+(bought*fill*(1+FEE)))/newqty
+                    cash-=spend
+                    c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",(pid,sym,"BUY",bought,fill,spend,spend*FEE,"إعادة توازن تجريبية",stamp()))
+                    qty=newqty
+            else:
+                sell=min(qty,(-delta)/price)
+                if sell*price>=5:
+                    fill=price*(1-SLIP); notional=sell*fill; fee=notional*FEE;cash+=notional-fee;qty-=sell
+                    c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",(pid,sym,"SELL",sell,fill,notional,fee,"إعادة توازن تجريبية",stamp()))
+                    avg=a["avg"] if qty>1e-12 else 0
+                else:avg=a["avg"]
+            c.execute("UPDATE assets SET qty=?,avg=?,last=?,risk=?,exposure=?,state=? WHERE pid=? AND symbol=?",(max(0,qty),avg,price,r["score"],r["exposure"],r["state"],pid,sym))
+        c.execute("UPDATE portfolios SET cash=? WHERE id=?",(cash,pid))
+def engine():
+    while True:
+        try:
+            refresh()
+            with conn() as c:
+                ids=[x[0] for x in c.execute("SELECT id FROM portfolios WHERE active=1")]
+                syms=set(x[0] for x in c.execute("SELECT DISTINCT symbol FROM assets"))
+            bars={"BTC":candles("BTC")}; syms.discard("BTC")
+            def load(s):
+                try:return s,candles(s)
+                except:return s,None
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for s,b in pool.map(load,sorted(syms)):
+                    if b:bars[s]=b
+            for pid in ids:
+                try:rebalance(pid,S["tickers"],bars,S["market"])
+                except Exception as e:print("REBALANCE_ERROR",pid,str(e),flush=True)
+            print("PAPER_REFRESH risk="+str(S["market"]["score"])+" portfolios="+str(len(ids)),flush=True)
+        except Exception as e:
+            with LOCK:S.update(error=str(e),confidence=0)
+            print("MARKET_DATA_ERROR",str(e),flush=True)
+        time.sleep(REFRESH)
+def dashboard():
+    with conn() as c: ids=[x[0] for x in c.execute("SELECT id FROM portfolios ORDER BY rowid DESC")]
+    return {"mode":"PAPER_ONLY","market":S["market"],"confidence":S["confidence"],"updated":S["updated"],"error":S["error"],"portfolios":[portfolio(x) for x in ids]}
+def send(h,code,obj):
+    b=json.dumps(obj,ensure_ascii=False,default=str).encode();h.send_response(code);h.send_header("Content-Type","application/json; charset=utf-8");h.send_header("Cache-Control","no-store");h.send_header("Content-Length",str(len(b)));h.end_headers();h.wfile.write(b)
+HTML=r'''<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BalanceGuard Paper</title><style>
+:root{--bg:#0b1220;--p:#121d30;--p2:#19263b;--t:#e8eef8;--m:#91a2bb;--l:#2b3b55;--a:#4f9cf9;--g:#20c997;--y:#f6bd4b;--r:#ff647c}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font-family:system-ui;padding:14px}body.light{--bg:#f2f5fa;--p:#fff;--p2:#f5f7fb;--t:#182338;--m:#64748b;--l:#e1e7f0;--a:#2563eb;--g:#059669;--y:#b7791f;--r:#dc3545}.wrap{max-width:1050px;margin:auto;padding-bottom:70px}.top,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}.brand{display:flex;align-items:center;gap:10px}.logo{background:linear-gradient(135deg,#2563eb,#18b89a);padding:12px;border-radius:13px;font-weight:900}.card{background:var(--p);border:1px solid var(--l);border-radius:17px;padding:14px;margin:12px 0}.muted,small{color:var(--m)}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric b{display:block;font-size:24px;margin:6px 0}.btn,input{font:inherit}.btn{background:var(--p2);border:1px solid var(--l);border-radius:11px;color:var(--t);padding:9px 12px}.primary{background:var(--a);color:white}.pill{border:1px solid var(--l);border-radius:20px;padding:4px 8px;font-size:12px}.good{color:var(--g)}.warn{color:var(--y)}.bad{color:var(--r)}.factors,.actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}.factor{border:1px solid var(--l);border-radius:9px;padding:6px;font-size:12px;color:var(--m)}h2{font-size:17px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}.stats div{background:var(--p2);border-radius:10px;padding:9px}.stats b{display:block;margin-top:4px}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px}td,th{text-align:right;padding:9px;border-bottom:1px solid var(--l)}th{color:var(--m)}.scroll{overflow:auto}.field{margin:10px 0}.field input{width:100%;padding:10px;background:var(--p2);border:1px solid var(--l);border-radius:10px;color:var(--t)}.coins{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}.coins label{background:var(--p2);padding:8px;border-radius:9px;font-size:13px}.notice{padding:10px;border:1px solid #d69b3d66;color:var(--y);border-radius:12px;font-size:12px;line-height:1.6}.hide{display:none}.bottom{position:fixed;bottom:0;left:0;right:0;background:var(--bg);border-top:1px solid var(--l);text-align:center;padding:10px;color:var(--m);font-size:11px}@media(max-width:700px){.grid{grid-template-columns:repeat(2,1fr)}.coins{grid-template-columns:repeat(2,1fr)}body{padding:10px}.stats b{font-size:13px}}
+</style><body><main class="wrap"><header class="top"><div class="brand"><div class="logo">BG</div><div><b>BalanceGuard</b><br><small>إدارة المخاطر وإعادة التوازن</small></div></div><button class="btn" id="theme">فاتح / غامق</button></header>
+<div class="notice">وضع تجريبي معزول — Paper Trading فقط. لا مفاتيح Bitget ولا أوامر حقيقية ولا رافعة ولا Short.</div>
+<h2>نبض السوق <span class="pill" id="status">جارٍ الاتصال</span></h2><div class="grid"><div class="card metric"><small>مخاطر السوق</small><b id="risk">--</b><small id="label">--</small></div><div class="card metric"><small>ثقة البيانات</small><b id="confidence">--</b><small>المصادر الأساسية</small></div><div class="card metric"><small>BTC 24 ساعة</small><b id="btc">--</b><small id="trend">--</small></div><div class="card metric"><small>اتساع سلبي</small><b id="breadth">--</b><small>العملات المتابعة</small></div></div>
+<div class="card"><div class="row"><b>أسباب التقييم</b><small id="updated">--</small></div><div class="factors" id="factors">بانتظار البيانات</div></div>
+<div class="row"><h2>محافظ المحاكاة</h2><button class="btn primary" id="open">＋ إنشاء محفظة</button></div>
+<div class="card hide" id="form"><div class="row"><b>محفظة جديدة</b><button class="btn" id="close">إغلاق</button></div><div class="field"><label>اسم المحفظة</label><input id="name" value="محفظتي التجريبية"></div><div class="field"><label>رأس المال الافتراضي USDT</label><input id="capital" type="number" value="1000" min="10"></div><p><small>اختر حتى 15 عملة</small></p><div class="coins" id="coins"></div><p><button class="btn primary" id="create">إنشاء</button> <small id="msg"></small></p></div>
+<div id="portfolios"><div class="card">لم تنشئ محافظ بعد.</div></div><h2>آخر عمليات المحاكاة</h2><div class="card scroll"><table><thead><tr><th>الوقت</th><th>العملة</th><th>العملية</th><th>القيمة USDT</th></tr></thead><tbody id="trades"><tr><td colspan="4">لا توجد عمليات</td></tr></tbody></table></div></main><footer class="bottom">BalanceGuard Paper • Spot فقط • لا أوامر حقيقية</footer>
+<script>
+var C=['BTC','ETH','SOL','BNB','XRP','ADA','DOGE','LINK','AVAX','DOT','LTC','TRX','BCH','TON','SHIB'],D=null;
+function el(x){return document.getElementById(x)}function f(x){return Number(x||0).toLocaleString('en-US',{maximumFractionDigits:2})}function esc(x){return String(x==null?'':x).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function api(path,opts){var key=localStorage.getItem('bg-key')||'';opts=opts||{};opts.headers=Object.assign({'Content-Type':'application/json','X-Dashboard-Key':key},opts.headers||{});return fetch(path,opts).then(function(r){if(r.status===401){key=prompt('أدخل رمز الدخول للوحة التحكم');if(!key)throw Error('يلزم رمز الدخول');localStorage.setItem('bg-key',key);opts.headers['X-Dashboard-Key']=key;return fetch(path,opts)}return r}).then(function(r){return r.json().then(function(j){if(!r.ok)throw Error(j.error||'تعذر تنفيذ الطلب');return j})})}
+function render(){if(!D)return;var m=D.market;if(m){el('risk').textContent=m.score+'/100';el('risk').className=m.score<30?'good':m.score<70?'warn':'bad';el('label').textContent=m.label;el('btc').textContent=(m.btcChange>0?'+':'')+f(m.btcChange)+'%';el('trend').textContent=m.trend;el('breadth').textContent=f(m.breadth)+'%';el('factors').innerHTML=m.factors.length?m.factors.map(function(x){return '<span class="factor">'+esc(x)+'</span>'}).join(''):'لا توجد إشارات ضغط رئيسية'}el('confidence').textContent=D.confidence+'%';el('status').textContent=D.error?'بيانات متوقفة':'متصل • Paper';el('updated').textContent=D.updated?new Date(D.updated*1000).toLocaleString('ar-EG'):(D.error||'بانتظار البيانات');if(D.error)el('factors').textContent=D.error;
+var ps=D.portfolios||[];el('portfolios').innerHTML=ps.length?ps.map(function(p){var h='<article class="card"><div class="row"><div><b>'+esc(p.name)+'</b><br><span class="pill '+(p.active?'good':'warn')+'">'+(p.active?'مفعلة':'متوقفة')+'</span></div><div class="actions"><button class="btn" onclick="toggleP(\\''+p.id+'\\')">'+(p.active?'إيقاف':'تشغيل')+'</button><button class="btn" onclick="rebalanceP(\\''+p.id+'\\')">إعادة توازن</button></div></div><div class="stats"><div><small>قيمة المحفظة</small><b>'+f(p.equity)+' USDT</b></div><div><small>النقد</small><b>'+f(p.cash)+' USDT</b></div><div><small>الربح / الخسارة</small><b class="'+(p.pnl>=0?'good':'bad')+'">'+(p.pnl>=0?'+':'')+f(p.pnl)+' ('+f(p.pnlPct)+'%)</b></div></div><div class="scroll"><table><thead><tr><th>العملة</th><th>السعر</th><th>القيمة</th><th>الخطر</th><th>القرار</th></tr></thead><tbody>';p.assets.forEach(function(a){h+='<tr><td>'+a.symbol+'</td><td>'+f(a.price)+'</td><td>'+f(a.value)+'</td><td>'+(a.risk==null?'--':f(a.risk))+'</td><td>'+esc(a.state)+'</td></tr>'});return h+'</tbody></table></div></article>'}).join(''):'<div class="card">لا توجد محافظ بعد. أنشئ أول محفظة تجريبية.</div>';
+var ts=[];ps.forEach(function(p){(p.trades||[]).forEach(function(t){ts.push(t)})});ts.sort(function(a,b){return b.id-a.id});el('trades').innerHTML=ts.length?ts.slice(0,15).map(function(t){return '<tr><td>'+new Date(t.created).toLocaleTimeString('ar-EG')+'</td><td>'+t.symbol+'</td><td class="'+(t.side==='BUY'?'good':'bad')+'">'+(t.side==='BUY'?'شراء افتراضي':'بيع افتراضي')+'</td><td>'+f(t.notional)+'</td></tr>'}).join(''):'<tr><td colspan="4">لا توجد عمليات</td></tr>'}
+function load(){api('/api/dashboard').then(function(x){D=x;render()}).catch(function(e){el('status').textContent=e.message})}
+el('theme').onclick=function(){document.body.classList.toggle('light');localStorage.setItem('bg-theme',document.body.classList.contains('light')?'light':'dark')};if(localStorage.getItem('bg-theme')==='light')document.body.classList.add('light');
+el('coins').innerHTML=C.map(function(c,i){return '<label><input type="checkbox" value="'+c+'" '+(i<5?'checked':'')+'> '+c+'/USDT</label>'}).join('');
+el('open').onclick=function(){el('form').classList.remove('hide')};el('close').onclick=function(){el('form').classList.add('hide')};
+el('create').onclick=function(){var sy=Array.from(document.querySelectorAll('#coins input:checked')).map(function(x){return x.value});if(!sy.length||sy.length>15){el('msg').textContent='اختر من 1 إلى 15 عملة';return}api('/api/portfolios',{method:'POST',body:JSON.stringify({name:el('name').value,capital:Number(el('capital').value),symbols:sy})}).then(function(){el('form').classList.add('hide');load()}).catch(function(e){el('msg').textContent=e.message})};
+window.toggleP=function(id){api('/api/portfolios/'+id+'/toggle',{method:'POST'}).then(load).catch(function(e){alert(e.message)})};window.rebalanceP=function(id){api('/api/portfolios/'+id+'/rebalance',{method:'POST'}).then(load).catch(function(e){alert(e.message)})};
+load();setInterval(load,15000);
+</script></body></html>'''
+class H(BaseHTTPRequestHandler):
+    def log_message(self,*a):pass
+    def auth(self):
+        p=os.environ.get("DASHBOARD_PASSWORD","")
+        if not p or self.headers.get("X-Dashboard-Key","")==p:return True
+        send(self,401,{"error":"رمز الدخول غير صحيح"});return False
+    def body(self):
+        n=int(self.headers.get("Content-Length","0"));return json.loads(self.rfile.read(min(n,100000)).decode() or "{}")
+    def do_GET(self):
+        if self.path=="/":
+            b=HTML.encode();self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8");self.send_header("Content-Length",str(len(b)));self.end_headers();self.wfile.write(b);return
+        if self.path=="/health":return send(self,200,{"ok":True,"mode":"PAPER_ONLY"})
+        if self.path.startswith("/api/") and not self.auth():return
+        if self.path=="/api/dashboard":return send(self,200,dashboard())
+        if self.path.startswith("/api/portfolios/"):
+            p=portfolio(self.path.split("/")[3]);return send(self,200,p) if p else send(self,404,{"error":"المحفظة غير موجودة"})
+        return send(self,404,{"error":"Not found"})
+    def do_POST(self):
+        if not self.auth():return
+        try:
+            if self.path=="/api/portfolios":
+                x=self.body();cash=float(x.get("capital",0));sy=list(dict.fromkeys(str(s).upper() for s in x.get("symbols",[])))
+                if not 10<=cash<=100000000:return send(self,400,{"error":"رأس المال يجب أن يكون بين 10 و100,000,000 USDT"})
+                if not 1<=len(sy)<=15 or any(s not in COINS for s in sy):return send(self,400,{"error":"اختر من 1 إلى 15 عملة من القائمة"})
+                pid=str(uuid.uuid4())
+                with conn() as c:
+                    c.execute("INSERT INTO portfolios VALUES(?,?,?,?,?,?)",(pid,str(x.get("name") or "محفظة تجريبية")[:32],cash,cash,1,stamp()))
+                    for s in sy:c.execute("INSERT INTO assets(pid,symbol) VALUES(?,?)",(pid,s))
+                return send(self,201,{"id":pid,"mode":"PAPER_ONLY"})
+            q=self.path.strip("/").split("/")
+            if len(q)==4 and q[:2]==["api","portfolios"]:
+                pid,action=q[2],q[3]
+                with conn() as c:
+                    p=c.execute("SELECT * FROM portfolios WHERE id=?",(pid,)).fetchone()
+                    if not p:return send(self,404,{"error":"المحفظة غير موجودة"})
+                    if action=="toggle":c.execute("UPDATE portfolios SET active=? WHERE id=?",(0 if p["active"] else 1,pid))
+                if action=="rebalance":
+                    with LOCK:t=dict(S["tickers"]);m=S["market"]
+                    if not m:return send(self,503,{"error":"بيانات السوق غير جاهزة"})
+                    with conn() as c:sy=[x[0] for x in c.execute("SELECT symbol FROM assets WHERE pid=?",(pid,))]
+                    b={}
+                    for s in sy:
+                        try:b[s]=candles(s)
+                        except:pass
+                    if len(b)!=len(sy):return send(self,503,{"error":"بيانات بعض العملات غير متاحة"})
+                    rebalance(pid,t,b,m)
+                elif action!="toggle":return send(self,404,{"error":"إجراء غير معروف"})
+                return send(self,200,{"ok":True,"portfolio":portfolio(pid)})
+            return send(self,404,{"error":"Not found"})
+        except Exception as e:print("API_ERROR",str(e),flush=True);return send(self,400,{"error":str(e)[:200]})
+def main():
+    init();threading.Thread(target=engine,daemon=True).start()
+    port=int(os.environ.get("PORT","8080"));print("BalanceGuard Paper listening; PAPER_ONLY; database="+DB,flush=True)
+    ThreadingHTTPServer(("0.0.0.0",port),H).serve_forever()
+if __name__=="__main__":main()
