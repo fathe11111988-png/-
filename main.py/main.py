@@ -1029,6 +1029,145 @@ def run_supertrend_vwap(raw, tf):
             report_supertrend_vwap(tag+" TEST", test_selected)
 
 
+# ───────────── EMA 9/21 + Daily VWAP: BTC Spot long-only backtest ─────────────
+EMA_VWAP = {
+    "fast": 9, "slow": 21, "atr_len": 14, "stop_atr": 1.5,
+    "risk_fraction": 0.005, "max_open": 1,
+}
+
+def ema_vwap_series(bars):
+    closes = [b[4] for b in bars]
+    fast = _ema(closes, EMA_VWAP["fast"])
+    slow = _ema(closes, EMA_VWAP["slow"])
+    atr = _atr_series(bars, EMA_VWAP["atr_len"])
+    vwap = [None] * len(bars)
+    day = None
+    cum_pv = cum_vol = 0.0
+    for i, b in enumerate(bars):
+        utc_day = b[0] // 86400
+        if utc_day != day:
+            day, cum_pv, cum_vol = utc_day, 0.0, 0.0
+        typical = (b[2] + b[3] + b[4]) / 3.0
+        cum_pv += typical * b[5]
+        cum_vol += b[5]
+        if cum_vol > 0:
+            vwap[i] = cum_pv / cum_vol
+    return fast, slow, atr, vwap
+
+
+def make_ema_vwap_trades(coin, bars, target_r):
+    fast, slow, atr, vwap = ema_vwap_series(bars)
+    trades, i = [], 1
+    while i < len(bars)-2:
+        if any(x is None for x in (fast[i], fast[i-1], slow[i], slow[i-1], atr[i], vwap[i])):
+            i += 1
+            continue
+        # Confirmed bullish EMA9/EMA21 crossover, with the close above same-bar daily VWAP.
+        cross_up = fast[i] > slow[i] and fast[i-1] <= slow[i-1]
+        if not (cross_up and bars[i][4] > vwap[i]):
+            i += 1
+            continue
+
+        entry_i = i + 1
+        entry = bars[entry_i][1]
+        if entry <= 0 or bars[entry_i][0] < START:
+            i += 1
+            continue
+        stop_distance = atr[i] * EMA_VWAP["stop_atr"]
+        stop = entry - stop_distance
+        target = entry + target_r * stop_distance
+        exit_i = exit_price = None
+        reason = None
+        for j in range(entry_i, len(bars)-1):
+            # Conservative intrabar ordering: stop is evaluated before target.
+            if bars[j][3] <= stop:
+                exit_i, exit_price, reason = j, min(bars[j][1], stop), "ATR_STOP"
+                break
+            if bars[j][2] >= target:
+                exit_i, exit_price, reason = j, max(bars[j][1], target), "TARGET"
+                break
+            if (fast[j] is not None and fast[j-1] is not None and
+                    slow[j] is not None and slow[j-1] is not None and
+                    fast[j] < slow[j] and fast[j-1] >= slow[j-1]):
+                exit_i, exit_price, reason = j+1, bars[j+1][1], "EMA_BEAR_CROSS"
+                break
+        if exit_i is None or exit_price is None or exit_price <= 0:
+            i += 1
+            continue
+
+        buy_at = entry * (1 + SLIP)
+        sell_at = exit_price * (1 - SLIP)
+        net = sell_at / buy_at * (1 - FEE)**2 - 1
+        risk = max(stop_distance / entry + 2*(FEE+SLIP), 0.003)
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price/entry-1, "net": net, "risk": risk,
+            "size": 0.0, "reason": reason, "rsi": 0,
+        })
+        i = exit_i
+    return trades
+
+
+def ema_vwap_portfolio(candidates):
+    selected, active = [], []
+    for trade in sorted(candidates, key=lambda x: (x["in"], x["coin"], x["out"])):
+        active = [x for x in active if x["out"] > trade["in"]]
+        if len(active) >= EMA_VWAP["max_open"] or any(x["coin"] == trade["coin"] for x in active):
+            continue
+        trade["size"] = min(EMA_VWAP["risk_fraction"] / max(trade["risk"], 1e-9),
+                            1.0 / EMA_VWAP["max_open"])
+        selected.append(trade)
+        active.append(trade)
+    return selected
+
+
+def report_ema_vwap(label, trades):
+    if not trades:
+        print(f"{label}: no closed trades", flush=True)
+        return
+    weighted = [t["size"] * t["net"] for t in trades]
+    gains = sum(x for x in weighted if x > 0)
+    losses = -sum(x for x in weighted if x < 0)
+    equity = peak = 1.0
+    max_dd = 0.0
+    for t in sorted(trades, key=lambda x: x["out"]):
+        equity *= 1.0 + t["size"] * t["net"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, 1.0 - equity/peak)
+    pf = gains/losses if losses else float("inf")
+    win_rate = 100 * sum(t["net"] > 0 for t in trades) / len(trades)
+    avg = 100 * sum(weighted) / len(trades)
+    reasons = {}
+    for t in trades:
+        reasons[t["reason"]] = reasons.get(t["reason"], 0) + 1
+    print(f"{label}: trades={len(trades)} win={win_rate:.1f}% avg_contribution={avg:+.3f}% "
+          f"PF_weighted={pf:.2f} account={100*(equity-1):+.2f}% maxDD={100*max_dd:.2f}% "
+          + " ".join(f"{k}={v}" for k,v in sorted(reasons.items())), flush=True)
+
+
+def run_ema_vwap(raw, tf):
+    print(f"\\n========== EMA 9/21 + DAILY VWAP BTC SPOT: {tf}m ==========", flush=True)
+    print("SETTINGS: EMA9 bullish cross above EMA21 on completed candle; close must be above UTC daily VWAP; "
+          "entry next candle open; ATR14 stop=1.5x; targets=2R/2.5R; exit on bearish EMA cross; "
+          "fees=0.10% and slippage=0.05% per side; Spot long-only; no live orders", flush=True)
+    pair = raw.get("BTC")
+    if not pair:
+        print("EMA9/21+VWAP: BTC data unavailable", flush=True)
+        return
+    bars = pair[0] if tf == 5 else pair[1]
+    for target_r in (2.0, 2.5):
+        candidates = make_ema_vwap_trades("BTC", bars, target_r)
+        train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+        test = [t for t in candidates if t["in"] >= SPLIT]
+        all_selected = ema_vwap_portfolio([dict(t) for t in candidates])
+        train_selected = ema_vwap_portfolio([dict(t) for t in train])
+        test_selected = ema_vwap_portfolio([dict(t) for t in test])
+        tag = f"EMA9/21+VWAP target={target_r:.1f}R {tf}m"
+        report_ema_vwap(tag+" ALL", all_selected)
+        report_ema_vwap(tag+" TRAIN", train_selected)
+        report_ema_vwap(tag+" TEST", test_selected)
+
+
 def run_backtest():
     print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
@@ -1065,6 +1204,7 @@ def run_backtest():
         run_divergence_hunter(raw, tf)
         run_ichimoku(raw, tf)
         run_supertrend_vwap(raw, tf)
+        run_ema_vwap(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
