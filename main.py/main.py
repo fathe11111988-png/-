@@ -1,7 +1,8 @@
 """Backtest: Zeiierman profile S/R levels + fixed entry/exit rules, Bitget spot, buy only.
 Python standard library only. Places no orders and needs no API keys.
 Indicator logic (c) Zeiierman, CC BY-NC-SA 4.0 (non-commercial), ported to Python."""
-import json, math, threading, time, urllib.request
+import json, math, os, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 
 COINS = ("BTC ETH SOL XRP ADA TIA WLD NEAR STX ENA ICP APT FET HYPE LINK AVAX "
@@ -264,7 +265,7 @@ def report(name, trades):
           f"account={100 * (equity - 1):+.1f}% max_drawdown={100 * drawdown:.1f}%")
 
 
-def main():
+def run_backtest():
     print(f"Downloading {len(COINS)} coins, please wait...", flush=True)
     with ThreadPoolExecutor(6) as pool:
         data = dict(pool.map(fetch, COINS))
@@ -292,6 +293,51 @@ def main():
         print("TEST by coin: " + " ".join(
             f"{c}={100 * v:+.1f}" for c, v in sorted(per.items(), key=lambda x: -x[1])))
     print("========== END ==========", flush=True)
+
+
+# EthioDeploy runs this as a Web Service and requires an HTTP health response.
+# The backtest itself runs independently in a background thread.
+_STATUS = {"state": "starting", "message": "Starting backtest", "error": None}
+_STATUS_LOCK = threading.Lock()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with _STATUS_LOCK:
+            payload = dict(_STATUS)
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def _run_background():
+    with _STATUS_LOCK:
+        _STATUS.update(state="running", message="Downloading market data and running backtest", error=None)
+    try:
+        run_backtest()
+        with _STATUS_LOCK:
+            _STATUS.update(state="completed", message="Backtest finished; see Runtime Logs for RESULTS", error=None)
+    except BaseException as exc:
+        with _STATUS_LOCK:
+            _STATUS.update(state="failed", message="Backtest failed", error=str(exc))
+        print(f"BACKTEST FAILED: {exc!r}", flush=True)
+        raise
+
+
+def main():
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server.daemon_threads = True
+    print(f"Health server listening on 0.0.0.0:{port}", flush=True)
+    worker = threading.Thread(target=_run_background, name="backtest-worker", daemon=False)
+    worker.start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":
