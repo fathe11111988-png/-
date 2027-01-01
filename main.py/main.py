@@ -76,17 +76,34 @@ def fetch(coin):
 
 
 def resample(bars, minutes):
-    seconds, out = minutes * 60, []
-    for ts, o, h, l, c, v in bars:
+    """Aggregate only complete, gap-free candles into the requested timeframe."""
+    seconds = minutes * 60
+    base_seconds = 300
+    expected = seconds // base_seconds
+    buckets = {}
+    for bar in bars:
+        ts = bar[0]
         key = ts - ts % seconds
-        if out and out[-1][0] == key:
-            b = out[-1]
-            b[2], b[3], b[4], b[5] = max(b[2], h), min(b[3], l), c, b[5] + v
-        else:
-            out.append([key, o, h, l, c, v])
-    # Drop a potentially incomplete final aggregate candle.
-    if out and out[-1][0] + seconds > NOW:
-        out.pop()
+        buckets.setdefault(key, {})[ts] = bar
+
+    out = []
+    for key in sorted(buckets):
+        # Do not include a still-forming higher-timeframe candle.
+        if key + seconds > NOW:
+            continue
+        group = buckets[key]
+        expected_times = [key + i * base_seconds for i in range(expected)]
+        if any(ts not in group for ts in expected_times):
+            continue
+        rows = [group[ts] for ts in expected_times]
+        out.append([
+            key,
+            rows[0][1],
+            max(row[2] for row in rows),
+            min(row[3] for row in rows),
+            rows[-1][4],
+            sum(row[5] for row in rows),
+        ])
     return out
 
 
@@ -157,7 +174,6 @@ def smart_money_breakouts(bars):
     bull_width = [0.0] * n
 
     since_reset = None
-    range_high = range_low = None
     channels = []
 
     for i, b in enumerate(bars):
@@ -166,20 +182,20 @@ def smart_money_breakouts(bars):
         )
         if cross_reset:
             since_reset = 0
-            range_high, range_low = b[2], b[3]
-        elif since_reset is None:
-            range_high, range_low = b[2], b[3]
-        else:
+        elif since_reset is not None:
             since_reset += 1
-            range_high = max(range_high, b[2])
-            range_low = min(range_low, b[3])
 
+        # Pine: duration=max(nz(barssince(crossover(lower, upper))), 1)
         duration = max((since_reset if since_reset is not None else 0), 1)
+        # Pine: h=ta.highest(high, duration), l=ta.lowest(low, duration)
+        window_start = max(0, i - duration + 1)
+        range_high = max(x[2] for x in bars[window_start:i+1])
+        range_low = min(x[3] for x in bars[window_start:i+1])
 
         channel_cross = i > 0 and _cross_over(
             upper[i-1], upper[i], lower[i-1], lower[i]
         )
-        if channel_cross and duration > 10 and range_high is not None:
+        if channel_cross and duration > 10:
             top, bottom = range_high, range_low
             # Nested Channels=false: reject a channel that overlaps an
             # already-active channel, matching f_can_create().
@@ -310,14 +326,20 @@ def run_backtest():
             coin_trades = make_trades(coin, bars, tf)
             candidates.extend(coin_trades)
             print(f"{coin} {tf}m: {len(coin_trades)} completed buy/sell cycles", flush=True)
-        selected = portfolio(candidates)
-        report(f"ALL ({DAYS}d)", selected)
-        report(f"TRAIN ({TRAIN_DAYS}d)", [t for t in selected if t["in"] < SPLIT])
-        report(f"TEST ({DAYS-TRAIN_DAYS}d)", [t for t in selected if t["in"] >= SPLIT])
+        # Keep portfolio selection independent in each evaluation segment.
+        # Exclude training trades that remain open across the TRAIN/TEST boundary.
+        selected_all = portfolio([dict(t) for t in candidates])
+        train_candidates = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+        test_candidates = [t for t in candidates if t["in"] >= SPLIT]
+        selected_train = portfolio([dict(t) for t in train_candidates])
+        selected_test = portfolio([dict(t) for t in test_candidates])
+
+        report(f"ALL ({DAYS}d)", selected_all)
+        report(f"TRAIN ({TRAIN_DAYS}d, closed before split)", selected_train)
+        report(f"TEST ({DAYS-TRAIN_DAYS}d, independent portfolio)", selected_test)
         by_coin = {}
-        for t in selected:
-            if t["in"] >= SPLIT:
-                by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
+        for t in selected_test:
+            by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
         if by_coin:
             print("TEST by coin: " + " ".join(
                 f"{c}={100*v:+.2f}%" for c, v in sorted(by_coin.items(), key=lambda x: -x[1])), flush=True)
