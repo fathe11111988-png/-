@@ -305,8 +305,196 @@ def report(label, trades):
           f"targets={targets} stops={stops} time_exits={timed}", flush=True)
 
 
+
+# ───────────── Scalp Pro: EMA/RSI/ATR pullback scalping ─────────────
+SCALP = {
+    "fast": 9, "slow": 21, "trend": 50, "rsi": 7,
+    "rsi_buy": 52.0, "rsi_sell": 48.0, "pull_bars": 6,
+    "atr": 14, "sl_mult": 1.2, "tp_mult": 2.0,
+    "min_atr_pct": 0.01, "cool_bars": 5,
+    "use_vol": False, "vol_mult": 1.2,
+    "use_time": True, "from_hhmm": 700, "to_hhmm": 2100, "tz_h": 2,
+}
+
+def _ema(values, length):
+    out = [None] * len(values)
+    if len(values) < length:
+        return out
+    seed = sum(values[:length]) / length
+    out[length-1] = seed
+    alpha = 2.0 / (length + 1)
+    for i in range(length, len(values)):
+        out[i] = alpha * values[i] + (1-alpha) * out[i-1]
+    return out
+
+
+def _wilder(values, length):
+    out = [None] * len(values)
+    if len(values) < length:
+        return out
+    out[length-1] = sum(values[:length]) / length
+    for i in range(length, len(values)):
+        out[i] = (out[i-1] * (length-1) + values[i]) / length
+    return out
+
+
+def _rsi_series(closes, length):
+    gains, losses = [0.0], [0.0]
+    for i in range(1, len(closes)):
+        change = closes[i] - closes[i-1]
+        gains.append(max(change, 0.0))
+        losses.append(max(-change, 0.0))
+    avg_gain, avg_loss = _wilder(gains, length), _wilder(losses, length)
+    out = [None] * len(closes)
+    for i in range(len(closes)):
+        if avg_gain[i] is None:
+            continue
+        if avg_loss[i] == 0:
+            out[i] = 100.0 if avg_gain[i] > 0 else 50.0
+        else:
+            rs = avg_gain[i] / avg_loss[i]
+            out[i] = 100.0 - 100.0 / (1.0 + rs)
+    return out
+
+
+def _atr_series(bars, length):
+    tr = []
+    for i, b in enumerate(bars):
+        if i == 0:
+            tr.append(b[2] - b[3])
+        else:
+            prev_close = bars[i-1][4]
+            tr.append(max(b[2]-b[3], abs(b[2]-prev_close), abs(b[3]-prev_close)))
+    return _wilder(tr, length)
+
+
+def _session_ok(ts):
+    if not SCALP["use_time"]:
+        return True
+    shifted = time.gmtime(ts + SCALP["tz_h"] * 3600)
+    hhmm = shifted.tm_hour * 100 + shifted.tm_min
+    start, end = SCALP["from_hhmm"], SCALP["to_hhmm"]
+    return start <= hhmm <= end if start <= end else (hhmm >= start or hhmm <= end)
+
+
+def scalp_pro_signals(bars):
+    """Completed-bar signals; all indicator calculations use current/past bars only."""
+    n = len(bars)
+    closes = [b[4] for b in bars]
+    fast = _ema(closes, SCALP["fast"])
+    slow = _ema(closes, SCALP["slow"])
+    trend = _ema(closes, SCALP["trend"])
+    rsi = _rsi_series(closes, SCALP["rsi"])
+    atr = _atr_series(bars, SCALP["atr"])
+    vol_avg = [None] * n
+    for i in range(19, n):
+        vol_avg[i] = sum(bars[j][5] for j in range(i-19, i+1)) / 20.0
+
+    buys, sells = [False]*n, [False]*n
+    buy_sl, buy_tp, sell_sl, sell_tp = [None]*n, [None]*n, [None]*n, [None]*n
+    last_buy = last_sell = -10000
+    for i in range(1, n):
+        if any(x is None for x in (fast[i], fast[i-1], slow[i], trend[i], trend[i-1], rsi[i], rsi[i-1], atr[i])):
+            continue
+        b = bars[i]
+        atr_pct = atr[i] / closes[i] * 100 if closes[i] else 0
+        in_window = _session_ok(b[0])
+        vol_ok = (not SCALP["use_vol"] or
+                  (vol_avg[i] is not None and b[5] > vol_avg[i] * SCALP["vol_mult"]))
+        calm = atr_pct >= SCALP["min_atr_pct"]
+        up = closes[i] > trend[i] and fast[i] > slow[i] and trend[i] > trend[i-1-2] if i >= 3 and trend[i-3] is not None else False
+        down = closes[i] < trend[i] and fast[i] < slow[i] and trend[i] < trend[i-3] if i >= 3 and trend[i-3] is not None else False
+        lo = max(0, i-SCALP["pull_bars"]+1)
+        dip = min(x[3] for x in bars[lo:i+1]) < fast[i]
+        rally = max(x[2] for x in bars[lo:i+1]) > fast[i]
+        cross_up = closes[i] > fast[i] and closes[i-1] <= fast[i-1]
+        cross_down = closes[i] < fast[i] and closes[i-1] >= fast[i-1]
+        raw_buy = up and dip and cross_up and rsi[i] > SCALP["rsi_buy"] and rsi[i] > rsi[i-1] and calm and in_window and vol_ok
+        raw_sell = down and rally and cross_down and rsi[i] < SCALP["rsi_sell"] and rsi[i] < rsi[i-1] and calm and in_window and vol_ok
+        gap_buy = i-last_buy > SCALP["cool_bars"] and i-last_sell > SCALP["cool_bars"]
+        gap_sell = i-last_sell > SCALP["cool_bars"] and i-last_buy > SCALP["cool_bars"]
+        if raw_buy and gap_buy:
+            buys[i] = True
+            buy_sl[i] = closes[i] - atr[i] * SCALP["sl_mult"]
+            buy_tp[i] = closes[i] + atr[i] * SCALP["tp_mult"]
+            last_buy = i
+        elif raw_sell and gap_sell:
+            sells[i] = True
+            sell_sl[i] = closes[i] + atr[i] * SCALP["sl_mult"]
+            sell_tp[i] = closes[i] - atr[i] * SCALP["tp_mult"]
+            last_sell = i
+    return buys, sells, buy_sl, buy_tp, rsi, atr
+
+
+def make_scalp_trades(coin, bars, tf):
+    buys, sells, stops, targets, rsis, atrs = scalp_pro_signals(bars)
+    trades = []
+    i = 0
+    while i < len(bars)-2:
+        if not buys[i]:
+            i += 1
+            continue
+        entry_i = i+1
+        entry = bars[entry_i][1]
+        if bars[entry_i][0] < START or entry <= 0:
+            i += 1
+            continue
+        sl, tp = stops[i], targets[i]
+        exit_i, reason, exit_price = None, None, None
+        for j in range(entry_i, len(bars)-1):
+            low, high = bars[j][3], bars[j][2]
+            # Conservative OHLC handling: if SL and TP touch in one candle, count SL first.
+            if low <= sl:
+                exit_i, reason, exit_price = j, "STOP", min(bars[j][1], sl)
+                break
+            if high >= tp:
+                exit_i, reason, exit_price = j, "TARGET", max(bars[j][1], tp)
+                break
+            if sells[j]:
+                exit_i, reason, exit_price = j+1, "SELL_SIGNAL", bars[j+1][1]
+                break
+        if exit_i is None or exit_price is None or exit_price <= 0:
+            i += 1
+            continue
+        buy_at, sell_at = entry*(1+SLIP), exit_price*(1-SLIP)
+        net = sell_at/buy_at*(1-FEE)**2-1
+        risk_pct = max((entry-sl)/entry, 0.003)
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price/entry-1, "net": net, "risk": risk_pct,
+            "rr": SCALP["tp_mult"]/SCALP["sl_mult"], "reason": reason,
+            "rsi": rsis[i] or 0,
+        })
+        i = exit_i
+    return trades
+
+
+def run_scalp_pro(raw, tf):
+    print(f"\\n========== SCALP PRO: {tf}m ==========", flush=True)
+    candidates = []
+    for coin, pair in raw.items():
+        bars = pair[0] if tf == 5 else pair[1]
+        if len(bars) < 220:
+            continue
+        trades = make_scalp_trades(coin, bars, tf)
+        candidates.extend(trades)
+        print(f"{coin} {tf}m Scalp Pro: {len(trades)} closed trades", flush=True)
+    all_trades = portfolio([dict(t) for t in candidates])
+    train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+    test = [t for t in candidates if t["in"] >= SPLIT]
+    train_trades = portfolio([dict(t) for t in train])
+    test_trades = portfolio([dict(t) for t in test])
+    report(f"SCALP PRO ALL ({DAYS}d)", all_trades)
+    report(f"SCALP PRO TRAIN ({TRAIN_DAYS}d)", train_trades)
+    report(f"SCALP PRO TEST ({DAYS-TRAIN_DAYS}d)", test_trades)
+    counts = {}
+    for t in test_trades:
+        counts[t["reason"]] = counts.get(t["reason"], 0)+1
+    print("SCALP PRO TEST exits: " + (", ".join(f"{k}={v}" for k,v in sorted(counts.items())) if counts else "none"), flush=True)
+
+
 def run_backtest():
-    print(f"STRATEGY=AlgoAlpha Smart Money Breakout Channels Buy-Only | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
+    print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
     print(f"Downloading Bitget Spot candles for {len(COINS)} coins...", flush=True)
     with ThreadPoolExecutor(6) as pool:
@@ -337,6 +525,7 @@ def run_backtest():
         report(f"ALL ({DAYS}d)", selected_all)
         report(f"TRAIN ({TRAIN_DAYS}d, closed before split)", selected_train)
         report(f"TEST ({DAYS-TRAIN_DAYS}d, independent portfolio)", selected_test)
+        run_scalp_pro(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
