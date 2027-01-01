@@ -1,49 +1,54 @@
-"""Backtest: Zeiierman profile S/R levels + fixed entry/exit rules, Bitget spot, buy only.
-Python standard library only. Places no orders and needs no API keys.
-Indicator logic (c) Zeiierman, CC BY-NC-SA 4.0 (non-commercial), ported to Python."""
+"""Bitget Spot backtest: Trend Pullback strategy.
+No live orders, no leverage, no short selling, no API keys required.
+Tests 5m entries with a confirmed 15m trend, plus standalone 15m entries.
+"""
 import json, math, os, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 
 COINS = ("BTC ETH SOL XRP ADA TIA WLD NEAR STX ENA ICP APT FET HYPE LINK AVAX "
          "SUI HBAR ARB QNT TAO INJ ZRO ALGO LIT").split()
-DAYS, WARMUP = 5, 15  # evaluate the most recent 5 days; extra warmup is indicator history
-TIMEFRAMES = (5, 15)                      # minutes
-FEE, SLIP = 0.001, 0.0005                 # per side
-MIN_SCORE, STOP_ATR, MIN_RR, MAX_HOLD = 60, 0.5, 1.5, 24
-RISK, MAX_OPEN = 0.01, 3
 
-# indicator defaults
-LOOKBACK, ROWS, SWING, SEARCH_ATR, NODE_MIN, EVID_MIN = 600, 72, 5, 1.2, 0.08, 0.22
-PULL, SCORE_MIN, MAX_LEVELS, MERGE_ATR, BREAK_ATR = 0.85, 30, 20, 0.16, 0.10
+DAYS, WARMUP = 90, 30
+FEE, SLIP = 0.001, 0.0005             # each side: 0.10% fee + 0.05% slippage
+REWARD_RISKS = (1.0, 1.2, 1.5)
+MAX_HOLD, MAX_OPEN, RISK = 24, 3, 0.01
+PULLBACK_ATR, STOP_BUFFER_ATR = 0.15, 0.10
+MIN_RSI, RSI_RISING = 45.0, True
 
 NOW = int(time.time() // 300 * 300)
 START = NOW - DAYS * 86400
-TRAIN_DAYS = DAYS * 3 // 5  # 3 days train, 2 days out-of-sample test
+TRAIN_DAYS = DAYS * 7 // 10
 SPLIT = START + TRAIN_DAYS * 86400
 _lock, _next = threading.Lock(), [0.0]
 
 
 def get(url):
+    err = None
     for attempt in range(6):
-        with _lock:                       # about 10 requests per second in total
+        with _lock:
             wait = _next[0] - time.time()
             if wait > 0:
                 time.sleep(wait)
-            _next[0] = time.time() + 0.1
+            _next[0] = time.time() + 0.11
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "backtest"})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                return json.load(r)["data"]
-        except Exception as e:
-            err = e
+            req = urllib.request.Request(url, headers={"User-Agent": "spot-trend-pullback-backtest"})
+            with urllib.request.urlopen(req, timeout=25) as response:
+                payload = json.load(response)
+            if payload.get("code") != "00000":
+                raise RuntimeError(str(payload))
+            return payload.get("data") or []
+        except Exception as exc:
+            err = exc
             time.sleep(2 ** attempt)
     raise RuntimeError(err)
 
 
 def fetch(coin):
-    """5-minute candles [ts_sec, o, h, l, c, base_volume], oldest first."""
-    rows, end, first = {}, NOW * 1000, (START - WARMUP * 86400) * 1000
+    """Download 5m Bitget Spot candles, oldest first."""
+    rows = {}
+    end = NOW * 1000
+    first = (START - WARMUP * 86400) * 1000
     try:
         while end > first:
             data = get("https://api.bitget.com/api/v2/spot/market/history-candles"
@@ -52,253 +57,238 @@ def fetch(coin):
                 break
             for d in data:
                 ts = int(d[0]) // 1000
-                if ts + 300 <= NOW:
+                if first // 1000 <= ts and ts + 300 <= NOW:
                     rows[ts] = [ts] + [float(x) for x in d[1:6]]
             oldest = min(int(d[0]) for d in data)
             if oldest >= end:
                 break
             end = oldest
-    except Exception as e:
-        print(f"{coin}: download failed ({e}), skipped", flush=True)
+    except Exception as exc:
+        print(f"{coin}: download failed ({exc}), skipped", flush=True)
         return coin, []
     bars = [rows[k] for k in sorted(rows)]
     if bars:
-        print(f"{coin}: {(bars[-1][0] - bars[0][0]) / 86400:.0f} days downloaded", flush=True)
+        days = (bars[-1][0] - bars[0][0]) / 86400
+        print(f"{coin}: {len(bars)} candles, {days:.1f} days downloaded", flush=True)
     else:
-        print(f"{coin}: no data on Bitget spot, skipped", flush=True)
+        print(f"{coin}: no Bitget Spot data, skipped", flush=True)
     return coin, bars
 
 
 def resample(bars, minutes):
-    sec, out = minutes * 60, []
+    seconds, out = minutes * 60, []
     for ts, o, h, l, c, v in bars:
-        key = ts - ts % sec
+        key = ts - ts % seconds
         if out and out[-1][0] == key:
             b = out[-1]
             b[2], b[3], b[4], b[5] = max(b[2], h), min(b[3], l), c, b[5] + v
         else:
             out.append([key, o, h, l, c, v])
+    # Drop a potentially incomplete final aggregate candle.
+    if out and out[-1][0] + seconds > NOW:
+        out.pop()
     return out
 
 
-def btc_filter(bars):
-    """hour start -> True if that closed 1h candle is above EMA200."""
-    ema, out = None, {}
-    for ts, o, h, l, c, v in resample(bars, 60):
-        ema = c if ema is None else ema + (c - ema) * 2 / 201
-        out[ts] = c > ema
+def ema(values, period):
+    out, alpha, value = [None] * len(values), 2.0 / (period + 1), None
+    for i, x in enumerate(values):
+        value = x if value is None else value + alpha * (x - value)
+        out[i] = value
     return out
 
 
-def clip(x):
-    return 0.0 if x < 0 else 1.0 if x > 1 else x
-
-
-def evaluate(B, avg_vol, atr, i, supp):
-    """Level from the pivot at bar i-SWING, using nothing after bar i."""
-    p = i - SWING
-    window = B[max(0, p - LOOKBACK + 1):p + 1]
-    lo = min(b[3] for b in window)
-    hi = max(b[2] for b in window)
-    step = max(hi - lo, 1e-12) / ROWS
-    tot, buy = [0.0] * ROWS, [0.0] * ROWS
-    for _, o, h, l, c, v in window:
-        r = h - l
-        bf = clip((c - l) / r) if r > 0 else 0.5
-        r0 = max(0, min(ROWS - 1, int((l - lo) / step)))
-        r1 = max(0, min(ROWS - 1, int((h - lo) / step)))
-        for j in range(r0, r1 + 1):
-            if r > 0:
-                rl = lo + j * step
-                av = v * max(0.0, min(h, rl + step) - max(l, rl)) / r
-            else:
-                av = v
-            tot[j] += av
-            buy[j] += av * bf
-
-    raw = B[p][3] if supp else B[p][2]
-    atr_p = max(atr[p], 1e-12)
-    mx = max(max(tot), 1e-7)
-    rad = max(atr_p * SEARCH_ATR, step * 2)
-    node, evid, strength = raw, -1.0, 0.0
-    for r in range(ROWS):
-        price = lo + (r + 0.5) * step
-        d = abs(price - raw)
-        if d > rad:
-            continue
-        rv = tot[r]
-        left = tot[r - 1] if r > 0 else rv
-        right = tot[r + 1] if r < ROWS - 1 else rv
-        peak = clip((rv / max((left + right) * 0.5, mx * 0.01) - 0.85) / 0.65)
-        share = clip(buy[r] / rv) if rv > 0 else 0.5
-        e = (0.5 * rv / mx + 0.2 * peak + 0.2 * (share if supp else 1 - share)
-             + 0.1 * (1 - d / rad))
-        if e > evid:
-            node, evid, strength = price, e, rv / mx
-    evid = max(evid, 0.0)
-    if strength < NODE_MIN or evid < EVID_MIN:
-        return None
-
-    _, o, h, l, c, v = B[p]
-    base = avg_vol[p] or v
-    vol_sc = clip(((v / base if base > 0 else 1.0) - 0.8) / 1.4)
-    wick = min(o, c) - l if supp else h - max(o, c)
-    wick_sc = clip(wick / max(h - l, 1e-12) / 0.5)
-    absorb = 0.0
-    for k in range(p - 3, p + 4):
-        _, ko, kh, kl, kc, kv = B[k]
-        kbase = avg_vol[k] or kv
-        small = clip((0.4 - abs(kc - ko) / max(kh - kl, 1e-12)) / 0.4)
-        big = clip(((kv / kbase if kbase > 0 else 1.0) - 1.0) / 0.5)
-        absorb = max(absorb, math.sqrt(small * big))
-    score = 100 * (0.5 * evid + 0.2 * absorb + 0.15 * vol_sc + 0.15 * wick_sc)
-    if score < SCORE_MIN:
-        return None
-    price = raw + (node - raw) * PULL * clip(evid / 0.65)
-    return [price, score, supp, i]        # i = the bar at which the level became known
-
-
-def signals(coin, B, tf, btc):
-    n = len(B)
-    atr, avg_vol, trs, vsum = [0.0] * n, [0.0] * n, 0.0, 0.0
-    for i, (_, o, h, l, c, v) in enumerate(B):
-        tr = h - l if i == 0 else max(h - l, abs(h - B[i-1][4]), abs(l - B[i-1][4]))
-        if i < 14:
-            trs += tr
-            atr[i] = trs / (i + 1)
+def indicators(bars):
+    n = len(bars)
+    closes = [b[4] for b in bars]
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    atr, rsi = [None] * n, [None] * n
+    gains, losses, tr_values = [], [], []
+    avg_gain = avg_loss = None
+    for i, b in enumerate(bars):
+        _, o, h, l, c, v = b
+        prev = bars[i-1][4] if i else c
+        tr_values.append(max(h-l, abs(h-prev), abs(l-prev)))
+        if i == 0:
+            atr[i] = tr_values[i]
+        elif i < 14:
+            atr[i] = sum(tr_values) / len(tr_values)
         else:
-            atr[i] = (atr[i-1] * 13 + tr) / 14
-        vsum += v - (B[i-40][5] if i >= 40 else 0)
-        avg_vol[i] = vsum / min(i + 1, 40)
+            atr[i] = (atr[i-1] * 13 + tr_values[i]) / 14
+        change = c - prev
+        gains.append(max(change, 0.0))
+        losses.append(max(-change, 0.0))
+        if i == 14:
+            avg_gain, avg_loss = sum(gains[1:15])/14, sum(losses[1:15])/14
+        elif i > 14:
+            avg_gain = (avg_gain * 13 + gains[i]) / 14
+            avg_loss = (avg_loss * 13 + losses[i]) / 14
+        if i >= 14:
+            rsi[i] = 100.0 if avg_loss == 0 else 100 - 100/(1 + avg_gain/avg_loss)
+    return {"ema20": e20, "ema50": e50, "atr": atr, "rsi": rsi}
 
-    levels, out = [], []
-    for i in range(40 + SWING * 2 + 6, n):
-        ts, o, h, l, c, v = B[i]
-        p = i - SWING
-        for supp, col in ((True, 3), (False, 2)):
-            x = B[p][col]
-            left = [B[k][col] for k in range(p - SWING, p)]
-            right = [B[k][col] for k in range(p + 1, i + 1)]
-            pivot = (x <= min(left) and x < min(right)) if supp else (x >= max(left) and x > max(right))
-            if not pivot:
-                continue
-            new = evaluate(B, avg_vol, atr, i, supp)
-            if not new:
-                continue
-            tol = atr[p] * MERGE_ATR
-            near = [lv for lv in levels if lv[2] == supp and abs(lv[0] - new[0]) <= tol]
-            if not near:
-                levels.append(new)
-            else:
-                old = min(near, key=lambda lv: abs(lv[0] - new[0]))
-                if new[1] > old[1]:
-                    old[:] = new
-        buf = atr[i] * BREAK_ATR
-        levels = [lv for lv in levels
-                  if not (c < lv[0] - buf if lv[2] else c > lv[0] + buf)]
-        while len(levels) > MAX_LEVELS:
-            levels.remove(min(levels, key=lambda lv: lv[1]))
 
-        close_time = ts + tf * 60
-        if close_time < START or c <= o:
-            continue
-        if not btc.get(close_time - close_time % 3600 - 3600, False):
-            continue
-        touched = [lv for lv in levels if lv[2] and lv[3] < i and lv[1] >= MIN_SCORE
-                   and l <= lv[0] + 0.1 * atr[i] and c > lv[0]]
-        above = [lv[0] for lv in levels if not lv[2] and lv[0] > c]
-        if not touched or not above:
-            continue
-        sup = max(touched, key=lambda lv: lv[1])
-        stop, target = sup[0] - STOP_ATR * atr[i], min(above)
-        if c <= stop or (target - c) / (c - stop) < MIN_RR:
-            continue
+def trend_is_up(bars, ind, i):
+    return (i >= 50 and bars[i][4] > ind["ema50"][i]
+            and ind["ema20"][i] > ind["ema50"][i])
 
-        exit_price = None
-        for j in range(i + 1, min(i + 1 + MAX_HOLD, n)):
-            if B[j][3] <= stop:           # stop is checked first (conservative)
-                exit_price = min(B[j][1], stop)
-            elif B[j][2] >= target:
-                exit_price = target
-            elif j == i + MAX_HOLD:
-                exit_price = B[j][4]
-            if exit_price is not None:
+
+def entry_signal(bars, ind, i, trend_ok):
+    """Signal is evaluated only after candle i has closed."""
+    if not trend_ok or i < 50:
+        return None
+    b = bars[i]
+    prev = bars[i-1]
+    atr = ind["atr"][i]
+    rsi, prev_rsi = ind["rsi"][i], ind["rsi"][i-1]
+    e20, prev_e20 = ind["ema20"][i], ind["ema20"][i-1]
+    if not atr or not rsi or prev_rsi is None:
+        return None
+    # Pullback near EMA20, then a bullish close back above it.
+    near_ema = b[3] <= e20 + PULLBACK_ATR * atr
+    reclaim = b[4] > e20 and b[4] > b[1]
+    recent_pullback = prev[4] <= prev_e20 + 0.35 * ind["atr"][i-1]
+    momentum = rsi > MIN_RSI and (not RSI_RISING or rsi > prev_rsi)
+    if not (near_ema and reclaim and recent_pullback and momentum):
+        return None
+    # Stop below the lowest low in the preceding six closed bars, including signal bar.
+    swing_low = min(x[3] for x in bars[i-5:i+1])
+    stop = swing_low - STOP_BUFFER_ATR * atr
+    entry = b[4]
+    if stop <= 0 or stop >= entry:
+        return None
+    return {"entry": entry, "stop": stop, "rsi": rsi, "atr": atr}
+
+
+def make_trades(coin, bars, tf, trend_bars, trend_ind, rr):
+    ind = indicators(bars)
+    trades = []
+    trend_index = {b[0]: i for i, b in enumerate(trend_bars)}
+    for i in range(51, len(bars)-1):
+        close_time = bars[i][0] + tf*60
+        if close_time < START:
+            continue
+        if tf == 5:
+            # Use only the latest 15m candle that had fully closed at signal time.
+            trend_start = ((close_time - 900) // 900) * 900
+            ti = trend_index.get(trend_start)
+            trend_ok = ti is not None and trend_is_up(trend_bars, trend_ind, ti)
+        else:
+            trend_ok = trend_is_up(bars, ind, i)
+        sig = entry_signal(bars, ind, i, trend_ok)
+        if not sig:
+            continue
+        entry, stop = sig["entry"], sig["stop"]
+        unit_risk = entry - stop
+        target = entry + unit_risk * rr
+        exit_price, exit_index, reason = None, None, None
+        last_j = min(i + MAX_HOLD, len(bars)-1)
+        for j in range(i+1, last_j+1):
+            # Conservative ordering: if stop and target touch in one candle, count stop.
+            if bars[j][3] <= stop:
+                exit_price, exit_index, reason = min(bars[j][1], stop), j, "STOP"
                 break
-        if exit_price is None:            # still open at the end of the data
+            if bars[j][2] >= target:
+                exit_price, exit_index, reason = target, j, "TARGET"
+                break
+            if j == i + MAX_HOLD:
+                exit_price, exit_index, reason = bars[j][4], j, "TIME"
+                break
+        if exit_price is None:
             continue
-        buy_at, sell_at = c * (1 + SLIP), exit_price * (1 - SLIP)
-        out.append({"coin": coin, "in": close_time, "out": B[j][0] + tf * 60,
-                    "score": sup[1], "gross": exit_price / c - 1,
-                    "net": sell_at / buy_at * (1 - FEE) ** 2 - 1,
-                    "risk": (c - stop) / c + 2 * (FEE + SLIP)})
-    return out
+        buy_at, sell_at = entry*(1+SLIP), exit_price*(1-SLIP)
+        net = sell_at/buy_at*(1-FEE)**2 - 1
+        trades.append({
+            "coin": coin, "in": close_time, "out": bars[exit_index][0]+tf*60,
+            "gross": exit_price/entry-1, "net": net,
+            "risk": unit_risk/entry + 2*(FEE+SLIP),
+            "rr": rr, "reason": reason, "rsi": sig["rsi"]
+        })
+    return trades
 
 
-def portfolio(cands):
-    taken, open_trades = [], []
-    for t in sorted(cands, key=lambda t: (t["in"], -t["score"])):
-        open_trades = [x for x in open_trades if x["out"] > t["in"]]
-        if len(open_trades) >= MAX_OPEN or any(x["coin"] == t["coin"] for x in open_trades):
+def portfolio(candidates):
+    selected, active = [], []
+    for trade in sorted(candidates, key=lambda x: x["in"]):
+        active = [x for x in active if x["out"] > trade["in"]]
+        if len(active) >= MAX_OPEN or any(x["coin"] == trade["coin"] for x in active):
             continue
-        t["size"] = min(RISK / t["risk"], 1 / MAX_OPEN)   # spot: no leverage
-        open_trades.append(t)
-        taken.append(t)
-    return taken
+        trade["size"] = min(RISK/max(trade["risk"], 1e-9), 1/MAX_OPEN)
+        active.append(trade)
+        selected.append(trade)
+    return selected
 
 
-def report(name, trades):
+def report(label, trades):
     if not trades:
-        print(f"{name}: no trades")
+        print(f"{label}: no closed trades", flush=True)
         return
     wins = sum(t["net"] for t in trades if t["net"] > 0)
     losses = -sum(t["net"] for t in trades if t["net"] <= 0)
     equity = peak = 1.0
-    drawdown = 0.0
-    for t in sorted(trades, key=lambda t: t["out"]):
-        equity *= 1 + t["size"] * t["net"]
+    max_dd = 0.0
+    for t in sorted(trades, key=lambda x: x["out"]):
+        equity *= 1 + t["size"]*t["net"]
         peak = max(peak, equity)
-        drawdown = max(drawdown, 1 - equity / peak)
-    k = len(trades)
-    print(f"{name}: trades={k} win={100 * sum(t['net'] > 0 for t in trades) / k:.1f}% "
-          f"avg_before_costs={100 * sum(t['gross'] for t in trades) / k:+.3f}% "
-          f"avg_after_costs={100 * sum(t['net'] for t in trades) / k:+.3f}% "
-          f"profit_factor={wins / losses if losses else float('inf'):.2f} "
-          f"account={100 * (equity - 1):+.1f}% max_drawdown={100 * drawdown:.1f}%")
+        max_dd = max(max_dd, 1-equity/peak)
+    count = len(trades)
+    win_rate = 100*sum(t["net"] > 0 for t in trades)/count
+    avg_net = 100*sum(t["net"] for t in trades)/count
+    pf = wins/losses if losses else float("inf")
+    targets = sum(t["reason"] == "TARGET" for t in trades)
+    stops = sum(t["reason"] == "STOP" for t in trades)
+    timed = sum(t["reason"] == "TIME" for t in trades)
+    print(f"{label}: trades={count} win={win_rate:.1f}% avg_net={avg_net:+.3f}% "
+          f"PF={pf:.2f} account={100*(equity-1):+.2f}% maxDD={100*max_dd:.2f}% "
+          f"targets={targets} stops={stops} time_exits={timed}", flush=True)
 
 
 def run_backtest():
-    print(f"Downloading {len(COINS)} coins, please wait...", flush=True)
+    print(f"STRATEGY=Trend Pullback | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d")
+    print(f"SETTINGS: EMA20/EMA50 trend; pullback to EMA20 within {PULLBACK_ATR} ATR; "
+          f"RSI14>{MIN_RSI} rising; stop=6-bar low - {STOP_BUFFER_ATR} ATR; "
+          f"fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side")
+    print(f"Downloading Bitget Spot candles for {len(COINS)} coins...", flush=True)
     with ThreadPoolExecutor(6) as pool:
-        data = dict(pool.map(fetch, COINS))
-    if not data["BTC"]:
-        raise SystemExit("No BTC data, cannot run.")
-    btc = btc_filter(data["BTC"])
-    summary = {}
-    for tf in TIMEFRAMES:
-        cands = []
-        for coin, bars in data.items():
-            if bars:
-                cands += signals(coin, bars if tf == 5 else resample(bars, tf), tf, btc)
-                print(f"tested {coin} {tf}m", flush=True)
-        summary[tf] = portfolio(cands)
-    print("\n========== RESULTS (copy from here) ==========")
-    for tf, trades in summary.items():
-        print(f"\n--- {tf} minutes ---")
-        report(f"ALL  ({DAYS}d)", trades)
-        report(f"TRAIN ({TRAIN_DAYS}d)", [t for t in trades if t["in"] < SPLIT])
-        report(f"TEST  ({DAYS - TRAIN_DAYS}d)", [t for t in trades if t["in"] >= SPLIT])
-        per = {}
-        for t in trades:
-            if t["in"] >= SPLIT:
-                per[t["coin"]] = per.get(t["coin"], 0) + t["size"] * t["net"]
-        print("TEST by coin: " + " ".join(
-            f"{c}={100 * v:+.1f}" for c, v in sorted(per.items(), key=lambda x: -x[1])))
-    print("========== END ==========", flush=True)
+        raw = dict(pool.map(fetch, COINS))
+    if not raw.get("BTC"):
+        raise SystemExit("No BTC data downloaded.")
+    results = {}
+    for coin, five in raw.items():
+        if not five:
+            continue
+        fifteen = resample(five, 15)
+        raw[coin] = (five, fifteen)
+    for tf in (5, 15):
+        print(f"\n========== TEST MODE: {tf}m ==========", flush=True)
+        for rr in REWARD_RISKS:
+            candidates = []
+            for coin, pair in raw.items():
+                five, fifteen = pair
+                bars = five if tf == 5 else fifteen
+                if len(bars) < 100:
+                    continue
+                trend_bars = fifteen
+                trend_ind = indicators(trend_bars)
+                candidates.extend(make_trades(coin, bars, tf, trend_bars, trend_ind, rr))
+            selected = portfolio(candidates)
+            results[(tf, rr)] = selected
+            print(f"\n--- {tf}m | target={rr:.1f}R ---", flush=True)
+            report(f"ALL ({DAYS}d)", selected)
+            report(f"TRAIN ({TRAIN_DAYS}d)", [t for t in selected if t["in"] < SPLIT])
+            report(f"TEST ({DAYS-TRAIN_DAYS}d)", [t for t in selected if t["in"] >= SPLIT])
+            by_coin = {}
+            for t in selected:
+                if t["in"] >= SPLIT:
+                    by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
+            if by_coin:
+                print("TEST by coin: " + " ".join(
+                    f"{c}={100*v:+.2f}%" for c, v in sorted(by_coin.items(), key=lambda x: -x[1])))
+    print("\n========== BACKTEST COMPLETE ==========", flush=True)
+    print("All results are simulated; no live orders were sent.", flush=True)
 
 
-# EthioDeploy runs this as a Web Service and requires an HTTP health response.
-# The backtest itself runs independently in a background thread.
-_STATUS = {"state": "starting", "message": "Starting backtest", "error": None}
+_STATUS = {"state": "starting", "message": "Starting Trend Pullback backtest", "error": None}
 _STATUS_LOCK = threading.Lock()
 
 
@@ -319,11 +309,11 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def _run_background():
     with _STATUS_LOCK:
-        _STATUS.update(state="running", message="Downloading market data and running backtest", error=None)
+        _STATUS.update(state="running", message="Downloading data and running Trend Pullback tests", error=None)
     try:
         run_backtest()
         with _STATUS_LOCK:
-            _STATUS.update(state="completed", message="Backtest finished; see Runtime Logs for RESULTS", error=None)
+            _STATUS.update(state="completed", message="Backtest finished; see Runtime Logs", error=None)
     except BaseException as exc:
         with _STATUS_LOCK:
             _STATUS.update(state="failed", message="Backtest failed", error=str(exc))
