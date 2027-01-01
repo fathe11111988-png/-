@@ -317,13 +317,13 @@ SCALP = {
 }
 
 def _ema(values, length):
+    # Pine ta.ema: seed with the first source value, then recurse.
     out = [None] * len(values)
-    if len(values) < length:
+    if not values:
         return out
-    seed = sum(values[:length]) / length
-    out[length-1] = seed
+    out[0] = values[0]
     alpha = 2.0 / (length + 1)
-    for i in range(length, len(values)):
+    for i in range(1, len(values)):
         out[i] = alpha * values[i] + (1-alpha) * out[i-1]
     return out
 
@@ -339,16 +339,22 @@ def _wilder(values, length):
 
 
 def _rsi_series(closes, length):
-    gains, losses = [0.0], [0.0]
-    for i in range(1, len(closes)):
-        change = closes[i] - closes[i-1]
-        gains.append(max(change, 0.0))
-        losses.append(max(-change, 0.0))
-    avg_gain, avg_loss = _wilder(gains, length), _wilder(losses, length)
-    out = [None] * len(closes)
-    for i in range(len(closes)):
-        if avg_gain[i] is None:
-            continue
+    # Pine ta.rsi uses RMA of the length actual close-to-close changes;
+    # the first bar has no change and is excluded from the seed.
+    n = len(closes)
+    out = [None] * n
+    if n <= length:
+        return out
+    gains = [max(closes[i]-closes[i-1], 0.0) for i in range(1, n)]
+    losses = [max(closes[i-1]-closes[i], 0.0) for i in range(1, n)]
+    avg_gain = [None] * n
+    avg_loss = [None] * n
+    avg_gain[length] = sum(gains[:length]) / length
+    avg_loss[length] = sum(losses[:length]) / length
+    for i in range(length+1, n):
+        avg_gain[i] = (avg_gain[i-1]*(length-1) + gains[i-1]) / length
+        avg_loss[i] = (avg_loss[i-1]*(length-1) + losses[i-1]) / length
+    for i in range(length, n):
         if avg_loss[i] == 0:
             out[i] = 100.0 if avg_gain[i] > 0 else 50.0
         else:
