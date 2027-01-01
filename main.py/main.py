@@ -1168,6 +1168,122 @@ def run_ema_vwap(raw, tf):
         report_ema_vwap(tag+" TEST", test_selected)
 
 
+# ───────────── EMA 9/21 + VWAP V2: filtered BTC Spot backtest ─────────────
+EMA_VWAP_V2 = {
+    "trend": 50, "slope_bars": 3, "atr_len": 14, "stop_atr": 1.5,
+    "volume_len": 20, "volume_mult": 1.1, "max_vwap_atr": 1.0,
+    "risk_fraction": 0.005, "max_open": 1,
+}
+
+def make_ema_vwap_v2_trades(coin, bars, target_r, use_volume, use_no_chase):
+    fast, slow, atr, vwap = ema_vwap_series(bars)
+    closes = [b[4] for b in bars]
+    trend = _ema(closes, EMA_VWAP_V2["trend"])
+    vol_avg = [None] * len(bars)
+    length = EMA_VWAP_V2["volume_len"]
+    for i in range(length-1, len(bars)):
+        vol_avg[i] = sum(bars[k][5] for k in range(i-length+1, i+1)) / length
+
+    trades, i = [], 1
+    while i < len(bars)-2:
+        vals = (fast[i], fast[i-1], slow[i], slow[i-1], atr[i],
+                vwap[i], trend[i], trend[i-EMA_VWAP_V2["slope_bars"]])
+        if any(x is None for x in vals):
+            i += 1
+            continue
+        cross_up = fast[i] > slow[i] and fast[i-1] <= slow[i-1]
+        base_ok = cross_up and closes[i] > vwap[i]
+        trend_ok = closes[i] > trend[i] and slow[i] > slow[i-EMA_VWAP_V2["slope_bars"]]
+        volume_ok = (not use_volume or
+                     (vol_avg[i] is not None and
+                      bars[i][5] >= vol_avg[i] * EMA_VWAP_V2["volume_mult"]))
+        distance_ok = (not use_no_chase or
+                       closes[i] - vwap[i] <= atr[i] * EMA_VWAP_V2["max_vwap_atr"])
+        if not (base_ok and trend_ok and volume_ok and distance_ok):
+            i += 1
+            continue
+
+        entry_i = i+1
+        entry = bars[entry_i][1]
+        if entry <= 0 or bars[entry_i][0] < START:
+            i += 1
+            continue
+        stop_distance = atr[i] * EMA_VWAP_V2["stop_atr"]
+        stop = entry - stop_distance
+        target = entry + target_r * stop_distance
+        exit_i = exit_price = None
+        reason = None
+        for j in range(entry_i, len(bars)-1):
+            if bars[j][3] <= stop:
+                exit_i, exit_price, reason = j, min(bars[j][1], stop), "ATR_STOP"
+                break
+            if bars[j][2] >= target:
+                exit_i, exit_price, reason = j, max(bars[j][1], target), "TARGET"
+                break
+            if (fast[j] is not None and fast[j-1] is not None and
+                    slow[j] is not None and slow[j-1] is not None and
+                    fast[j] < slow[j] and fast[j-1] >= slow[j-1]):
+                exit_i, exit_price, reason = j+1, bars[j+1][1], "EMA_BEAR_CROSS"
+                break
+        if exit_i is None or exit_price is None or exit_price <= 0:
+            i += 1
+            continue
+        buy_at = entry * (1+SLIP)
+        sell_at = exit_price * (1-SLIP)
+        net = sell_at/buy_at*(1-FEE)**2 - 1
+        risk = max(stop_distance/entry + 2*(FEE+SLIP), 0.003)
+        trades.append({
+            "coin": coin, "in": bars[entry_i][0], "out": bars[exit_i][0],
+            "gross": exit_price/entry-1, "net": net, "risk": risk,
+            "size": 0.0, "reason": reason, "rsi": 0,
+        })
+        i = exit_i
+    return trades
+
+
+def ema_vwap_v2_portfolio(candidates):
+    selected, active = [], []
+    for trade in sorted(candidates, key=lambda x: (x["in"], x["coin"], x["out"])):
+        active = [x for x in active if x["out"] > trade["in"]]
+        if len(active) >= EMA_VWAP_V2["max_open"] or any(x["coin"] == trade["coin"] for x in active):
+            continue
+        trade["size"] = min(EMA_VWAP_V2["risk_fraction"]/max(trade["risk"], 1e-9),
+                            1.0/EMA_VWAP_V2["max_open"])
+        selected.append(trade)
+        active.append(trade)
+    return selected
+
+
+def run_ema_vwap_v2(raw, tf):
+    print(f"\\n========== EMA 9/21 + VWAP V2 FILTERED BTC SPOT: {tf}m ==========", flush=True)
+    print("V2 filters: close>EMA50, EMA21 rising over 3 bars; variants add volume>=SMA20*1.1 "
+          "and/or limit close-VWAP distance to 1 ATR; next-bar-open; ATR14 stop=1.5x; "
+          "targets=2R/2.5R; costs included; Spot long-only; no live orders", flush=True)
+    pair = raw.get("BTC")
+    if not pair:
+        print("EMA9/21+VWAP V2: BTC data unavailable", flush=True)
+        return
+    bars = pair[0] if tf == 5 else pair[1]
+    variants = (
+        ("TREND", False, False),
+        ("TREND_VOLUME", True, False),
+        ("TREND_NO_CHASE", False, True),
+        ("TREND_VOLUME_NO_CHASE", True, True),
+    )
+    for target_r in (2.0, 2.5):
+        for name, use_volume, use_no_chase in variants:
+            candidates = make_ema_vwap_v2_trades("BTC", bars, target_r, use_volume, use_no_chase)
+            train = [t for t in candidates if t["in"] < SPLIT and t["out"] < SPLIT]
+            test = [t for t in candidates if t["in"] >= SPLIT]
+            all_selected = ema_vwap_v2_portfolio([dict(t) for t in candidates])
+            train_selected = ema_vwap_v2_portfolio([dict(t) for t in train])
+            test_selected = ema_vwap_v2_portfolio([dict(t) for t in test])
+            tag = f"EMA9/21+VWAP V2 {name} target={target_r:.1f}R {tf}m"
+            report_ema_vwap(tag+" ALL", all_selected)
+            report_ema_vwap(tag+" TRAIN", train_selected)
+            report_ema_vwap(tag+" TEST", test_selected)
+
+
 def run_backtest():
     print(f"STRATEGIES=AlgoAlpha Smart Money Breakout Channels + Scalp Pro (both Spot buy-only) | coins={len(COINS)} | evaluation={DAYS}d | warmup={WARMUP}d", flush=True)
     print(f"SETTINGS: Normalization Length={NORMALIZATION_LENGTH}, Box Detection Length={BOX_DETECTION_LENGTH}, Strong Closes Only={STRONG_CLOSES_ONLY}, Nested Channels={ALLOW_NESTED_CHANNELS}; buy on confirmed bullish channel breakout, exit on confirmed bearish channel breakout; next-candle open execution; fees={FEE*100:.2f}% and slippage={SLIP*100:.2f}% per side", flush=True)
@@ -1205,6 +1321,7 @@ def run_backtest():
         run_ichimoku(raw, tf)
         run_supertrend_vwap(raw, tf)
         run_ema_vwap(raw, tf)
+        run_ema_vwap_v2(raw, tf)
         by_coin = {}
         for t in selected_test:
             by_coin[t["coin"]] = by_coin.get(t["coin"], 0) + t["size"]*t["net"]
