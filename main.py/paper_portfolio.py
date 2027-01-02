@@ -420,6 +420,7 @@ def liquidation_regression_test():
         with conn() as c:
             c.execute("INSERT INTO portfolios(id,name,initial_cash,cash,active,created) VALUES(?,?,?,?,?,?)",("liquidation-test","Regression 100 USDT",100,96,1,stamp()))
             c.execute("INSERT INTO assets(pid,symbol,qty,avg,last,risk,exposure,state,reason) VALUES(?,?,?,?,?,?,?,?,?)",("liquidation-test","BTC",.002,2000,2000,60,.2,"holding",""))
+            c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",("liquidation-test","BTC","BUY",.002,2000,4,0,"recent trade cooldown seed",stamp()))
         SYMBOL_RULES.update(data={"BTC":{"min_usdt":1.0,"qty_precision":6,"status":"online"}},updated=time.time(),error=None)
         asset_risk=lambda *args:{"score":90,"exposure":0.0,"state":"خروج دفاعي كامل","reasons":["اختبار تصفية"],"reason":"اختبار تصفية"}
         stats=lambda bars:{"atr":1.0}
