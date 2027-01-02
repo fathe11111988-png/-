@@ -166,20 +166,32 @@ def market_score(t,b,fast=None):
       {"name":"اتساع السوق السلبي","value":round(breadth_points/25*100),"points":breadth_points,"max":25,"detail":f"{sum(v<0 for v in vals)} من {len(vals)} عملة متراجعة"},
       {"name":"تقلب BTC (ATR%)","value":round(atr_points/25*100),"points":atr_points,"max":25,"detail":f"ATR الحالي {z['atr']:.2f}%"}
     ]
+    fast=fast or {}
+    fs=fast.get("score",0);s=min(100,round(s+fs*.45))
+    if fast.get("emergency"):s=max(s,85);why.append("قاطع طوارئ: إشارة سوق حرجة")
+    why.extend(x["name"]+" ("+str(x["value"])+")" for x in fast.get("signals",[]))
     drivers=dict(S.get("drivers") or {})
     valid=[v for v in drivers.values() if isinstance(v,dict) and v.get("risk") is not None]
     weights={"NASDAQ":1.2,"SPX":1.2,"DXY":1.1,"USDT.D":1.2,"VIX":1.0,"US10Y":0.8,"BTC_BOOK":1.0,"BTC_FUNDING":0.8}
-    if len(valid)>=3:
-        wsum=sum(weights.get(v.get("id"),1.0) for v in valid)
-        macro=sum(float(v["risk"])*weights.get(v.get("id"),1.0) for v in valid)/max(wsum,1e-9)
-        base=s; s=round(base*.60+macro*.40)
+    now=time.time()
+    usable=[]
+    for v in valid:
+        age=now-float(v.get("updated_ts") or now)
+        stale_limit=72*3600 if datetime.now(timezone.utc).weekday()>=5 else 2*3600
+        if v.get("source")=="Yahoo Finance" and age>1800:continue
+        if v.get("source")=="Yahoo Finance" and age>stale_limit:continue
+        usable.append(v)
+    if len(usable)>=3:
+        wsum=sum(weights.get(v.get("id"),1.0) for v in usable)
+        macro=sum(float(v["risk"])*weights.get(v.get("id"),1.0) for v in usable)/max(wsum,1e-9)
+        base=s; s=round(base*.72+macro*.28)
         why.append("تم دمج محركات الأسواق العالمية المتاحة في درجة الخطر")
         confidence=round(40+60*min(1,len(valid)/6))
     else:
         macro=None; confidence=round(40+60*min(1,len(valid)/6))
         why.append("بيانات المحركات العالمية غير مكتملة؛ الدرجة تعتمد على بيانات Bitget المتاحة فقط")
-    return {"score":s,"label":risk_label(s),"breadth":round(breadth,1),"btcChange":round(ch,2),"atr":round(z["atr"],2),"trend":"صاعد" if z["close"]>z["e50"] and z["e20"]>z["e50"] else "ضعيف / هابط","factors":why,"breakdown":breakdown,"drivers":drivers,"macroScore":round(macro) if macro is not None else None,"confidence":confidence}
-def asset_risk(sym,t,b,m):
+    return {"score":s,"label":risk_label(s),"breadth":round(breadth,1),"btcChange":round(ch,2),"atr":round(z["atr"],2),"trend":"صاعد" if z["close"]>z["e50"] and z["e20"]>z["e50"] else "ضعيف / هابط","factors":why,"breakdown":breakdown,"drivers":drivers,"macroScore":round(macro) if macro is not None else None,"confidence":confidence,"fastSignals":fast.get("signals",[]),"fastMetrics":{k:fast.get(k) for k in ("r5","r15","r60","volumeRatio","realizedVol","bookBidShare","emergency")},"sourceQuality":{"Bitget Spot":"طازج" if time.time()-S.get("price_updated",0)<30 else "متأخر","Yahoo Finance":"يُخفض وزنه عند التأخر/إغلاق السوق"}}
+def asset_risk(sym,t,b,m,fastbars=None):
     z=stats(b)
     if not z:return None
     s=0; why=[]
@@ -190,8 +202,21 @@ def asset_risk(sym,t,b,m):
     elif t[sym]["change"]<0:s+=7;why.append("تراجع يومي")
     if z["atr"]>=3:s+=20;why.append("تقلب مرتفع")
     elif z["atr"]>=2:s+=10;why.append("تقلب ملحوظ")
-    score=max(s,m["score"]); e,label=exposure(score)
-    return {"score":score,"exposure":e,"state":label,"reasons":why}
+    fastbars=fastbars or {};own=[x[4] for x in fastbars.get(sym,[])];btc=[x[4] for x in fastbars.get("BTC",[])]
+    corr=corr_returns(own,btc) if sym!="BTC" else 1.0
+    fast_ret=pct_change(own,3)
+    if fast_ret is not None and fast_ret<=-1.2:s+=15;why.append("هبوط العملة خلال 15 دقيقة")
+    if len(fastbars.get(sym,[]))>=22:
+        vv=sorted(x[5] for x in fastbars[sym][-21:-1]);med=vv[len(vv)//2] if vv else 0
+        vr=fastbars[sym][-1][5]/med if med>0 else 1
+        if vr>=2 and (fast_ret or 0)<-.25:s+=12;why.append("حجم بيع مفاجئ")
+    liquidity=float(t[sym].get("volume") or 0)
+    if liquidity<250000:s+=10;why.append("سيولة Spot منخفضة")
+    if z["atr"]>=3:s+=8;why.append("تقلب العملة مرتفع")
+    systemic=m["score"]*(.25+.45*max(0,min(1,corr)))
+    score=round(min(100,s+systemic));e,label=exposure(score)
+    if m.get("fastSignals"):why.extend(["السوق العام: "+x["name"] for x in m["fastSignals"][:2]])
+    return {"score":score,"exposure":e,"state":label,"reasons":why,"correlationBTC":round(corr,2),"liquidityUSDT":round(liquidity)}
 def yahoo_driver(driver_id,symbol,name,kind):
     url="https://query1.finance.yahoo.com/v8/finance/chart/"+symbol+"?range=5d&interval=15m"
     j=fetch(url); result=(j.get("chart",{}).get("result") or [None])[0]
@@ -205,7 +230,8 @@ def yahoo_driver(driver_id,symbol,name,kind):
     elif kind=="positive": risk=max(0,min(100,50+c24*35))
     elif kind=="volatility": risk=max(0,min(100,50+c24*3))
     else: risk=max(0,min(100,50+c24*5))
-    return {"id":driver_id,"name":name,"value":round(last,4),"change1h":round(c1,3),"change24h":round(c24,3),"risk":round(risk,1),"source":"Yahoo Finance","updated":stamp(),"status":"متصل"}
+    ts=float(result.get("meta",{}).get("regularMarketTime") or time.time());age=max(0,time.time()-ts)
+    return {"id":driver_id,"name":name,"value":round(last,4),"change1h":round(c1,3),"change24h":round(c24,3),"risk":round(risk,1),"source":"Yahoo Finance","updated":stamp(),"updated_ts":ts,"ageSeconds":round(age),"quality":"طازج" if age<1800 else "متأخر","status":"متصل" if age<7200 else "متأخر"}
 def load_macro_drivers():
     specs=[("NASDAQ","%5ENDX","Nasdaq 100","inverse"),("SPX","%5EGSPC","S&P 500","inverse"),("DXY","DX-Y.NYB","مؤشر الدولار DXY","positive"),("VIX","%5EVIX","مؤشر التقلب VIX","volatility"),("US10Y","%5ETNX","عائد سندات 10 سنوات","positive")]
     out={}
@@ -232,8 +258,10 @@ def load_macro_drivers():
     try:
         f=fetch("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT")
         funding=float(f.get("lastFundingRate") or 0)*100
+        oi=fetch("https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT",timeout=5,retries=1)
+        oi_value=float(oi.get("openInterest") or 0)
         risk=max(0,min(100,50+abs(funding)*1000))
-        out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"ازدحام التمويل في عقود BTC","value":round(funding,5),"change1h":None,"change24h":None,"risk":round(risk,1),"source":"Binance Futures Public API","updated":stamp(),"status":"متصل","note":"مقياس ازدحام/رافعة للمراقبة فقط، لا توجد أوامر Futures"}
+        out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"ازدحام التمويل والفائدة المفتوحة BTC","value":round(funding,5),"openInterest":oi_value,"change1h":None,"change24h":None,"risk":round(risk,1),"source":"Binance Futures Public API","updated":stamp(),"updated_ts":time.time(),"status":"متصل","note":"مؤشر عقود عام فقط؛ لا توجد أوامر Futures"}
     except Exception as e:
         out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"معدل تمويل BTC","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Binance Public API"}
     try:
@@ -246,6 +274,9 @@ def load_macro_drivers():
             out["USDT.D"]={"id":"USDT.D","name":"هيمنة USDT (تقديري من القيمة السوقية)","value":round(dom,3),"change1h":None,"change24h":round(ch,3),"risk":round(risk,1),"source":"CoinGecko Global + Tether","updated":stamp(),"status":"متصل","note":"تغير نسبي تقريبي في الهيمنة، وليس سلسلة TradingView المباشرة"}
     except Exception as e:
         out["USDT.D"]={"id":"USDT.D","name":"هيمنة USDT","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"CoinGecko"}
+    for v in out.values():
+        if v.get("status")=="متصل":v.setdefault("updated_ts",time.time());v.setdefault("quality","طازج")
+        else:v["quality"]="غير متاح"
     with LOCK:S["drivers"]=out;S["drivers_updated"]=time.time()
     print("MACRO_DRIVERS "+json.dumps({k:v.get("status") for k,v in out.items()},ensure_ascii=False),flush=True)
 def macro_engine():
