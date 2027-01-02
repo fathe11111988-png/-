@@ -44,6 +44,8 @@ def init():
         CREATE INDEX IF NOT EXISTS risk_history_lookup ON risk_history(pid,symbol,id DESC);
         CREATE TABLE IF NOT EXISTS market_risk_history(id INTEGER PRIMARY KEY AUTOINCREMENT,score REAL,created TEXT);
         """)
+        cols={x[1] for x in c.execute("PRAGMA table_info(assets)").fetchall()}
+        if "reason" not in cols:c.execute("ALTER TABLE assets ADD COLUMN reason TEXT DEFAULT ''")
 def fetch(url,timeout=7,retries=2):
     last=None
     for attempt in range(retries+1):
@@ -316,12 +318,12 @@ def portfolio(pid):
         price=t.get(a["symbol"],{}).get("price") or a["last"]; value=a["qty"]*price
         equity+=value;invested+=value
         quote=t.get(a["symbol"],{})
-        assets.append({"symbol":a["symbol"],"qty":a["qty"],"avg":a["avg"],"price":price,"change24h":quote.get("change"),"priceLive":bool(quote.get("price")),"value":value,"pnl":(price-a["avg"])*a["qty"],"risk":a["risk"],"exposure":a["exposure"],"state":a["state"],"riskHistory":histories.get(a["symbol"],[]),"riskUpdated":risk_times[a["symbol"]][0] if risk_times[a["symbol"]] else None})
+        assets.append({"symbol":a["symbol"],"qty":a["qty"],"avg":a["avg"],"price":price,"change24h":quote.get("change"),"priceLive":bool(quote.get("price")),"value":value,"pnl":(price-a["avg"])*a["qty"],"risk":a["risk"],"exposure":a["exposure"],"state":a["state"],"reason":a["reason"] if "reason" in a.keys() else "","riskHistory":histories.get(a["symbol"],[]),"riskUpdated":risk_times[a["symbol"]][0] if risk_times[a["symbol"]] else None})
     risk_values=[(float(a["risk"]),float(a["qty"])*float(t.get(a["symbol"],{}).get("price") or a["last"] or 0)) for a in aa if a["risk"] is not None]
     risk_weight=sum(v for _,v in risk_values)
     portfolio_risk=sum(r*v for r,v in risk_values)/risk_weight if risk_weight>0 else None
     return {"id":p["id"],"name":p["name"],"cash":p["cash"],"initial":p["initial_cash"],"equity":equity,"invested":invested,"pnl":equity-p["initial_cash"],"pnlPct":(equity/p["initial_cash"]-1)*100,"riskScore":round(portfolio_risk,1) if portfolio_risk is not None else None,"riskLabel":risk_label(portfolio_risk) if portfolio_risk is not None else "بانتظار البيانات","active":bool(p["active"]),"assets":assets,"trades":[dict(x) for x in tt]}
-def rebalance(pid,t,b,m):
+def rebalance(pid,t,b,m,fastbars=None):
     with conn() as c:
         p=c.execute("SELECT * FROM portfolios WHERE id=?",(pid,)).fetchone()
         if not p or not p["active"]:return
@@ -341,17 +343,34 @@ def rebalance(pid,t,b,m):
             if sym not in b or not b[sym]:
                 c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("شموع العملة غير متاحة حاليًا",pid,sym))
                 continue
-            r=asset_risk(sym,t,b[sym],m)
+            r=asset_risk(sym,t,b[sym],m,fastbars)
             if r is None:
                 c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("شموع غير كافية — نحتاج 55 شمعة مغلقة",pid,sym))
                 continue
             price=t[sym]["price"]; qty=float(a["qty"]); avg=float(a["avg"])
             prior=c.execute("SELECT score FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT 2",(pid,sym)).fetchall()
-            if r["exposure"]>float(a["exposure"] or 0) and (len(prior)<2 or any(float(x[0])>r["score"]+2 for x in prior)):
-                r["exposure"]=float(a["exposure"] or 0); r["state"]="انتظار تأكيد التعافي"
+            current=float(a["exposure"] or 0);desired=float(r["exposure"]);emergency=bool(m.get("fastMetrics",{}).get("emergency"))
+            if desired>current:
+                safe=len(prior)>=RECOVERY_CONFIRMATIONS and all(float(x[0])<r["score"]-2 for x in prior[:RECOVERY_CONFIRMATIONS])
+                if not safe:desired=current;r["state"]="انتظار تأكيد التعافي"
+                else:desired=min(desired,current+.10);r["state"]="عودة تدريجية مؤكدة"
+            elif desired<current:
+                if not (emergency or r["score"]>=70 or len(prior)>=FAST_SIGNAL_CONFIRMATIONS):desired=current;r["state"]="تأكيد إشارة الخطر"
+                else:r["state"]="تخفيف سريع"
+            r["exposure"]=desired
+            r["reason"]="؛ ".join(r.get("reasons",[])) or r["state"]
             c.execute("INSERT INTO risk_history(pid,symbol,score,created) VALUES(?,?,?,?)",(pid,sym,r["score"],stamp()))
+            c.execute("UPDATE assets SET reason=? WHERE pid=? AND symbol=?",(r.get("reason",""),pid,sym))
             c.execute("DELETE FROM risk_history WHERE pid=? AND symbol=? AND id NOT IN (SELECT id FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT 240)",(pid,sym,pid,sym))
             delta=each*r["exposure"]-qty*price
+            last_trade=c.execute("SELECT created FROM trades WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT 1",(pid,sym)).fetchone()
+            elapsed=999999
+            if last_trade:
+                try:elapsed=(datetime.now(timezone.utc)-datetime.fromisoformat(last_trade[0])).total_seconds()
+                except Exception:pass
+            if elapsed<MIN_TRADE_INTERVAL and not emergency:delta=0;r["state"]="فترة تهدئة لمنع التداول المتكرر"
+            delta=max(-each*MAX_EXPOSURE_STEP,min(each*MAX_EXPOSURE_STEP,delta))
+            if emergency and r["exposure"]>.20:r["exposure"]=.20;delta=each*.20-qty*price
             if abs(delta)<max(5,each*.025):
                 c.execute("UPDATE assets SET last=?,risk=?,exposure=?,state=? WHERE pid=? AND symbol=?",(price,r["score"],r["exposure"],r["state"],pid,sym));continue
             if delta>0:
@@ -374,22 +393,35 @@ def rebalance(pid,t,b,m):
 def engine():
     while True:
         try:
-            refresh()
             with conn() as c:
                 ids=[x[0] for x in c.execute("SELECT id FROM portfolios WHERE active=1")]
                 syms=set(x[0] for x in c.execute("SELECT DISTINCT symbol FROM assets"))
-            bars={"BTC":candles("BTC")}; syms.discard("BTC")
-            def load(s):
-                try:return s,candles(s),None
-                except Exception as e:return s,None,str(e)
+            syms.add("BTC")
+            def load_fast(sym):
+                try:return sym,candles(sym,FAST_INTERVAL,FAST_LIMIT),None
+                except Exception as e:return sym,None,str(e)
+            fastbars={}
             with ThreadPoolExecutor(max_workers=8) as pool:
-                for s,b,err in pool.map(load,sorted(syms)):
-                    if b:bars[s]=b
-                    else:print("CANDLE_DATA_UNAVAILABLE",s,err or "empty response",flush=True)
+                for sym,fb,err in pool.map(load_fast,sorted(syms)):
+                    if fb:fastbars[sym]=fb
+                    else:print("FAST_CANDLE_UNAVAILABLE",sym,err or "empty",flush=True)
+            t=dict(S.get("tickers") or {})
+            if not t:t=tickers()
+            btc_hour=candles("BTC","1h",220)
+            fast=fast_market_signals(t,fastbars);m=market_score(t,btc_hour,fast)
+            with LOCK:S.update(tickers=t,fast_bars=fastbars,fast_updated=time.time(),market=m,updated=time.time(),error=None,confidence=m.get("confidence",0))
+            with conn() as c:
+                c.execute("INSERT INTO market_risk_history(score,created) VALUES(?,?)",(m["score"],stamp()))
+                c.execute("DELETE FROM market_risk_history WHERE id NOT IN (SELECT id FROM market_risk_history ORDER BY id DESC LIMIT 240)")
+            bars={"BTC":btc_hour}
+            for sym in syms:
+                if sym=="BTC":continue
+                try:bars[sym]=candles(sym,"1h",100)
+                except Exception as e:print("CANDLE_DATA_UNAVAILABLE",sym,str(e),flush=True)
             for pid in ids:
-                try:rebalance(pid,S["tickers"],bars,S["market"])
+                try:rebalance(pid,t,bars,m,fastbars)
                 except Exception as e:print("REBALANCE_ERROR",pid,str(e),flush=True)
-            print("PAPER_REFRESH risk="+str(S["market"]["score"])+" portfolios="+str(len(ids)),flush=True)
+            print("PAPER_REFRESH risk="+str(m["score"])+" fast="+str(fast["score"])+" portfolios="+str(len(ids)),flush=True)
         except Exception as e:
             with LOCK:S.update(error=str(e),confidence=0)
             print("MARKET_DATA_ERROR",str(e),flush=True)
