@@ -345,9 +345,18 @@ def rebalance(pid,t,b,m,fastbars=None):
         for a in aa:
             price=t.get(a["symbol"],{}).get("price") or a["last"] or 0
             equity+=float(a["qty"])*price
-        each=equity/len(syms); cash=float(p["cash"])
+        raw_weights={}
         for a in aa:
-            sym=a["symbol"]
+            sym=a["symbol"];fb=fastbars.get(sym,[]) if fastbars else [];own=[x[4] for x in fb];btc=[x[4] for x in (fastbars or {}).get("BTC",[])]
+            corr=corr_returns(own,btc) if sym!="BTC" else 1.0
+            st=stats(b.get(sym,[]));vol=st["atr"] if st else 2.0
+            liquidity=float(t.get(sym,{}).get("volume") or 0)
+            corr_factor=1-.25*max(0,min(1,corr));vol_factor=1/(1+max(0,vol-1)/3);liq_factor=min(1,max(.35,math.sqrt(max(0,liquidity)/1000000)))
+            raw_weights[sym]=max(.05,corr_factor*vol_factor*liq_factor)
+        weight_total=sum(raw_weights.values()) or len(syms)
+        cash=float(p["cash"])
+        for a in aa:
+            sym=a["symbol"];each=equity*raw_weights.get(sym,1)/weight_total
             if sym not in t:
                 c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("بيانات السعر غير متاحة",pid,sym))
                 continue
