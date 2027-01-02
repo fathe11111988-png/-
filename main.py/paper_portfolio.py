@@ -406,7 +406,7 @@ def paper_sell_plan(qty,price,target_value,min_usdt,precision,force_exit=False):
     scale=10**max(0,min(12,int(precision)))
     raw=qty if force_exit else min(qty,max(0,(qty*price-target_value)/price))
     amount=qty if force_exit else math.floor(raw*scale+1e-10)/scale
-    if amount<=0 or amount*price+1e-10<float(min_usdt):return 0.0
+    if amount<=0 or amount*price*(1-SLIP)+1e-10<float(min_usdt):return 0.0
     return min(qty,amount)
 
 def liquidation_regression_test():
