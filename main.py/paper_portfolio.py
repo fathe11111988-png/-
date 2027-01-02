@@ -315,7 +315,7 @@ def portfolio(pid):
         if not p:return None
         aa=c.execute("SELECT * FROM assets WHERE pid=? ORDER BY symbol",(pid,)).fetchall()
         tt=c.execute("SELECT * FROM trades WHERE pid=? ORDER BY id DESC LIMIT 15",(pid,)).fetchall()
-        histories={a["symbol"]:[float(x[0]) for x in c.execute("SELECT score FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT ?4",(pid,a["symbol"])).fetchall()][::-1] for a in aa}
+        histories={a["symbol"]:[float(x[0]) for x in c.execute("SELECT score FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT 24",(pid,a["symbol"])).fetchall()][::-1] for a in aa}
         risk_times={a["symbol"]:c.execute("SELECT created FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT 1",(pid,a["symbol"])).fetchone() for a in aa}
     t=S["tickers"]; assets=[]; equity=float(p["cash"]); invested=0
     for a in aa:
@@ -352,7 +352,7 @@ def rebalance(pid,t,b,m,fastbars=None):
                 c.execute("UPDATE assets SET risk=NULL,exposure=0,state=? WHERE pid=? AND symbol=?",("شموع غير كافية — نحتاج 55 شمعة مغلقة",pid,sym))
                 continue
             price=t[sym]["price"]; qty=float(a["qty"]); avg=float(a["avg"])
-            prior=c.execute("SELECT score FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT 2",(pid,sym,RECOVERY_CONFIRMATIONS)).fetchall()
+            prior=c.execute("SELECT score FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT ?",(pid,sym,RECOVERY_CONFIRMATIONS)).fetchall()
             current=float(a["exposure"] or 0);desired=float(r["exposure"]);emergency=bool(m.get("fastMetrics",{}).get("emergency"))
             if desired>current:
                 safe=len(prior)>=RECOVERY_CONFIRMATIONS and all(float(x[0])<r["score"]-2 for x in prior[:RECOVERY_CONFIRMATIONS])
