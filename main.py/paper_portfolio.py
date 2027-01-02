@@ -9,10 +9,14 @@ from contextlib import contextmanager
 DB = os.environ.get("DB_PATH", "/data/paper_portfolio.db")
 if not os.path.isdir(os.path.dirname(DB) or "."):
     DB = os.path.join(os.path.dirname(__file__), "paper_portfolio.db")
-FEE, SLIP, REFRESH = .001, .0005, 60
-PRICE_REFRESH = 10
+# Heuristic risk tuning; calibrate with walk-forward backtests.
+FEE, SLIP, REFRESH = .001, .0005, 30
+PRICE_REFRESH = 5
+FAST_INTERVAL="5m"; FAST_LIMIT=120
+EMERGENCY_15M_DROP=-1.8; EMERGENCY_60M_DROP=-3.5; EMERGENCY_REALIZED_VOL=1.25
+MIN_TRADE_INTERVAL=120; MAX_EXPOSURE_STEP=.20; RECOVERY_CONFIRMATIONS=6; FAST_SIGNAL_CONFIRMATIONS=2
 COINS = ["BTC","ETH","SOL","BNB","XRP","ADA","DOGE","LINK","AVAX","DOT","LTC","TRX","BCH","TON","SHIB"]
-S = {"tickers":{}, "market":None, "drivers":{}, "drivers_updated":0, "updated":0, "error":None, "confidence":0, "price_updated":0}
+S = {"tickers":{}, "market":None, "drivers":{}, "drivers_updated":0, "updated":0, "error":None, "confidence":0, "price_updated":0, "fast_bars":{}, "fast_updated":0}
 LOCK = threading.RLock()
 
 def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -40,9 +44,16 @@ def init():
         CREATE INDEX IF NOT EXISTS risk_history_lookup ON risk_history(pid,symbol,id DESC);
         CREATE TABLE IF NOT EXISTS market_risk_history(id INTEGER PRIMARY KEY AUTOINCREMENT,score REAL,created TEXT);
         """)
-def fetch(url):
-    req=Request(url,headers={"User-Agent":"BalanceGuard-Paper/1.0","Accept":"application/json"})
-    with urlopen(req,timeout=12) as r: return json.loads(r.read().decode())
+def fetch(url,timeout=7,retries=2):
+    last=None
+    for attempt in range(retries+1):
+        try:
+            req=Request(url,headers={"User-Agent":"BalanceGuard-Paper/1.0","Accept":"application/json"})
+            with urlopen(req,timeout=timeout) as r:return json.loads(r.read().decode())
+        except Exception as e:
+            last=e
+            if attempt<retries:time.sleep(.25*(attempt+1))
+    raise last
 def tickers():
     x=fetch("https://api.bitget.com/api/v2/spot/market/tickers")
     if x.get("code")!="00000": raise RuntimeError("Bitget ticker API error")
@@ -56,14 +67,15 @@ def tickers():
         except: pass
     if not out: raise RuntimeError("No usable Bitget spot tickers")
     return out
-def candles(sym):
-    x=fetch("https://api.bitget.com/api/v2/spot/market/candles?symbol="+sym+"USDT&granularity=1h&limit=220")
+def candles(sym,granularity="1h",limit=220):
+    interval_ms={"1h":3600000,"15m":900000,"5m":300000}.get(granularity,3600000)
+    x=fetch("https://api.bitget.com/api/v2/spot/market/candles?symbol="+sym+"USDT&granularity="+granularity+"&limit="+str(limit))
     if x.get("code")!="00000": raise RuntimeError("Bitget candle API error: "+sym)
     out=[]; now=int(time.time()*1000)
     for r in x.get("data",[]):
         try:
             ts=int(r[0])
-            if ts+3600000<=now: out.append([ts,float(r[1]),float(r[2]),float(r[3]),float(r[4]),float(r[5])])
+            if ts+interval_ms<=now: out.append([ts,float(r[1]),float(r[2]),float(r[3]),float(r[4]),float(r[5])])
         except: pass
     return sorted(out,key=lambda z:z[0])
 def ema(v,n):
@@ -80,7 +92,49 @@ def stats(b):
     return {"close":c[-1],"e20":ema(c,20),"e50":ema(c,50),"atr":sum(tr)/15/c[-1]*100}
 def risk_label(s): return "طبيعي" if s<25 else "حذر" if s<40 else "خطر متوسط" if s<55 else "خطر مرتفع" if s<70 else "خطر شديد" if s<85 else "خطر حرج"
 def exposure(s): return (1,"تعرض كامل") if s<25 else (.8,"احتفاظ موسع") if s<40 else (.6,"احتفاظ حذر") if s<55 else (.4,"تخفيف تدريجي") if s<70 else (.2,"دفاع مرتفع") if s<85 else (0,"خروج دفاعي")
-def market_score(t,b):
+def pct_change(values,periods):
+    if len(values)<=periods or values[-periods-1]<=0:return None
+    return (values[-1]/values[-periods-1]-1)*100
+def fast_market_signals(t,bars):
+    b=bars.get("BTC") or []; c=[x[4] for x in b]; signals=[]; score=0
+    r5=pct_change(c,1); r15=pct_change(c,3); r60=pct_change(c,12)
+    if r5 is not None and r5<=-.65:score+=12;signals.append({"name":"تسارع هبوط 5 دقائق","value":round(r5,2),"weight":12})
+    if r15 is not None and r15<=-1.2:score+=18;signals.append({"name":"هبوط 15 دقيقة","value":round(r15,2),"weight":18})
+    if r60 is not None and r60<=-2.2:score+=16;signals.append({"name":"هبوط ساعة","value":round(r60,2),"weight":16})
+    vr=None
+    if len(b)>=22:
+        vv=sorted(x[5] for x in b[-21:-1]);med=vv[len(vv)//2] if vv else 0
+        vr=b[-1][5]/med if med>0 else None
+        if vr is not None and vr>=2 and (r5 or 0)<-.25:score+=16;signals.append({"name":"قفزة حجم مع هبوط","value":round(vr,2),"weight":16})
+    rv=None
+    if len(c)>=60:
+        recent=[abs(c[i]/c[i-1]-1)*100 for i in range(len(c)-12,len(c))]
+        prior=[abs(c[i]/c[i-1]-1)*100 for i in range(len(c)-60,len(c)-12)]
+        base=sum(prior)/len(prior) if prior else 0;rv=sum(recent)/len(recent) if recent else 0
+        if base>0 and rv/base>=2.2:score+=14;signals.append({"name":"قفزة التقلب المحقق","value":round(rv/base,2),"weight":14})
+    book=None
+    try:
+        ob=fetch("https://api.bitget.com/api/v2/spot/market/orderbook?symbol=BTCUSDT&type=step0&limit=50",timeout=5,retries=1).get("data",{})
+        mid=float(t.get("BTC",{}).get("price") or 0)
+        bids=sum(float(x[0])*float(x[1]) for x in ob.get("bids",[]) if mid and float(x[0])>=mid*.995)
+        asks=sum(float(x[0])*float(x[1]) for x in ob.get("asks",[]) if mid and float(x[0])<=mid*1.005)
+        if bids+asks>0:
+            book=bids/(bids+asks)
+            if book<.42:score+=14;signals.append({"name":"انقلاب دفتر الأوامر للبيع","value":round(book*100,1),"weight":14})
+    except Exception:pass
+    emergency=(r15 is not None and r15<=EMERGENCY_15M_DROP) or (r60 is not None and r60<=EMERGENCY_60M_DROP) or (rv is not None and rv>=EMERGENCY_REALIZED_VOL)
+    if emergency:signals.append({"name":"قاطع الطوارئ","value":round(r15 if r15 is not None and r15<=EMERGENCY_15M_DROP else r60 if r60 is not None else rv,2),"weight":100})
+    return {"score":min(100,score),"signals":signals,"r5":r5,"r15":r15,"r60":r60,"volumeRatio":vr,"realizedVol":rv,"bookBidShare":book,"emergency":emergency}
+def corr_returns(a,b):
+    n=min(len(a),len(b),60)
+    if n<12:return .5
+    ra=[a[i]/a[i-1]-1 for i in range(-n+1,0) if a[i-1]>0];rb=[b[i]/b[i-1]-1 for i in range(-n+1,0) if b[i-1]>0]
+    n=min(len(ra),len(rb))
+    if n<10:return .5
+    ra=ra[-n:];rb=rb[-n:];ma=sum(ra)/n;mb=sum(rb)/n
+    va=sum((x-ma)**2 for x in ra);vb=sum((x-mb)**2 for x in rb)
+    return sum((ra[i]-ma)*(rb[i]-mb) for i in range(n))/math.sqrt(va*vb) if va>0 and vb>0 else .5
+def market_score(t,b,fast=None):
     z=stats(b)
     if not z or "BTC" not in t: raise RuntimeError("BTC candles/ticker unavailable")
     s=0; why=[]; ch=t["BTC"]["change"]
