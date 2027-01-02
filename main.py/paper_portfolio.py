@@ -1,5 +1,5 @@
 """BalanceGuard Paper: multi-portfolio Spot risk monitor. Paper-only; no live orders."""
-import os, json, time, math, sqlite3, threading, uuid, py_compile
+import os, json, time, math, sqlite3, threading, uuid, py_compile, tempfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
@@ -410,10 +410,34 @@ def paper_sell_plan(qty,price,target_value,min_usdt,precision,force_exit=False):
     return min(qty,amount)
 
 def liquidation_regression_test():
-    # 100 USDT paper portfolio; 4 USDT position, pair minimum 1 USDT.
-    qty=4.0/2.0;sold=paper_sell_plan(qty,2.0,0.0,1.0,6,force_exit=True)
-    assert abs(sold-qty)<1e-12 and sold*2.0==4.0 and sold>qty*MAX_EXPOSURE_STEP
-    print("LIQUIDATION_REGRESSION_OK capital=100 holding=4 minTradeUSDT=1 sold=4 target=0 bypass=MAX_EXPOSURE_STEP,cooldown",flush=True)
+    # Integration regression: a 100 USDT paper portfolio with a 4 USDT BTC holding.
+    global DB, asset_risk, stats, corr_returns
+    old_db=DB;old_rules=dict(SYMBOL_RULES);old_risk=asset_risk;old_stats=stats;old_corr=corr_returns
+    fd,path=tempfile.mkstemp(prefix="bg-liquidation-",suffix=".sqlite");os.close(fd)
+    try:
+        DB=path
+        init()
+        with conn() as c:
+            c.execute("INSERT INTO portfolios(id,name,initial_cash,cash,active,created) VALUES(?,?,?,?,?,?)",("liquidation-test","Regression 100 USDT",100,96,1,stamp()))
+            c.execute("INSERT INTO assets(pid,symbol,qty,avg,last,risk,exposure,state,reason) VALUES(?,?,?,?,?,?,?,?,?)",("liquidation-test","BTC",.002,2000,2000,60,.2,"holding",""))
+        SYMBOL_RULES.update(data={"BTC":{"min_usdt":1.0,"qty_precision":6,"status":"online"}},updated=time.time(),error=None)
+        asset_risk=lambda *args:{"score":90,"exposure":0.0,"state":"خروج دفاعي كامل","reasons":["اختبار تصفية"],"reason":"اختبار تصفية"}
+        stats=lambda bars:{"atr":1.0}
+        corr_returns=lambda a,b:0.5
+        rebalance("liquidation-test",{"BTC":{"price":2000.0,"volume":1000000.0}},{"BTC":[[0,2000,2000,2000,2000,1]]},{"fastMetrics":{"emergency":False}})
+        with conn() as c:
+            trade=c.execute("SELECT side,qty,notional,reason FROM trades WHERE pid=? ORDER BY id DESC LIMIT 1",("liquidation-test",)).fetchone()
+            asset=c.execute("SELECT qty,exposure FROM assets WHERE pid=? AND symbol='BTC'",("liquidation-test",)).fetchone()
+            p=c.execute("SELECT cash FROM portfolios WHERE id='liquidation-test'").fetchone()
+        assert trade and trade["side"]=="SELL" and abs(float(trade["qty"])-.002)<1e-12, "full SELL trade not recorded"
+        assert float(trade["notional"])<5.0 and float(asset["qty"])<1e-12 and float(asset["exposure"])==0, "position was not fully liquidated below generic 5 USDT floor"
+        assert float(p["cash"])>96.0, "sale proceeds were not returned to paper cash"
+        print("LIQUIDATION_REGRESSION_OK capital=100 position=4.00 minTradeUSDT=1.00 soldNotional="+str(round(float(trade["notional"]),4))+" remainingQty="+str(asset["qty"])+" paperCash="+str(round(float(p["cash"]),4)),flush=True)
+    finally:
+        DB=old_db;SYMBOL_RULES.clear();SYMBOL_RULES.update(old_rules);asset_risk=old_risk;stats=old_stats;corr_returns=old_corr
+        for suffix in ("","-wal","-shm"):
+            try:os.remove(path+suffix)
+            except OSError:pass
 
 def rebalance(pid,t,b,m,fastbars=None):
     rules=spot_symbol_rules()
