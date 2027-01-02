@@ -12,7 +12,7 @@ if not os.path.isdir(os.path.dirname(DB) or "."):
 # Heuristic risk tuning; calibrate with walk-forward backtests.
 FEE, SLIP, REFRESH = .001, .0005, 30
 PRICE_REFRESH = 5
-FAST_INTERVAL="5m"; FAST_LIMIT=120
+FAST_INTERVAL="5min"; FAST_LIMIT=120
 EMERGENCY_15M_DROP=-1.8; EMERGENCY_60M_DROP=-3.5; EMERGENCY_REALIZED_VOL=1.25
 MIN_TRADE_INTERVAL=120; MAX_EXPOSURE_STEP=.20; RECOVERY_CONFIRMATIONS=6; FAST_SIGNAL_CONFIRMATIONS=2
 COINS = ["BTC","ETH","SOL","BNB","XRP","ADA","DOGE","LINK","AVAX","DOT","LTC","TRX","BCH","TON","SHIB"]
@@ -70,7 +70,7 @@ def tickers():
     if not out: raise RuntimeError("No usable Bitget spot tickers")
     return out
 def candles(sym,granularity="1h",limit=220):
-    interval_ms={"1h":3600000,"15m":900000,"5m":300000}.get(granularity,3600000)
+    interval_ms={"1h":3600000,"15min":900000,"5min":300000}.get(granularity,3600000)
     x=fetch("https://api.bitget.com/api/v2/spot/market/candles?symbol="+sym+"USDT&granularity="+granularity+"&limit="+str(limit))
     if x.get("code")!="00000": raise RuntimeError("Bitget candle API error: "+sym)
     out=[]; now=int(time.time()*1000)
