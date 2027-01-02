@@ -279,6 +279,8 @@ def load_macro_drivers():
             bid_share=bid_depth/total_depth*100
             risk=max(0,min(100,50+(50-bid_share)*1.5))
             out["BTC_BOOK"]={"id":"BTC_BOOK","name":"اختلال عمق دفتر BTC الفوري","value":round(bid_share,2),"change1h":None,"change24h":None,"risk":round(risk,1),"source":"Bitget Spot Order Book ±1%","updated":stamp(),"status":"متصل","note":"قيمة المؤشر نسبة عمق الشراء إلى إجمالي عمق الشراء والبيع"}
+        else:
+            out["BTC_BOOK"]={"id":"BTC_BOOK","name":"دفتر أوامر BTC الفوري","status":"غير متاح","quality":"غير متاح","error":"عمق دفتر الأوامر أو السعر المرجعي غير كافٍ لحساب النسبة","risk":None,"source":"Bitget Spot"}
     except Exception as e:
         out["BTC_BOOK"]={"id":"BTC_BOOK","name":"دفتر أوامر BTC الفوري","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Bitget Spot"}
     try:
