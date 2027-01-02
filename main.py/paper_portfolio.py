@@ -111,7 +111,7 @@ def fast_market_signals(t,bars):
     rv=None
     if len(c)>=60:
         recent=[abs(c[i]/c[i-1]-1)*100 for i in range(len(c)-12,len(c))]
-        prior=[abs(c[i]/c[i-1]-1)*100 for i in range(len(c)-60,len(c)-12)]
+        prior=[abs(c[i]/c[i-1]-1)*100 for i in range(max(1,len(c)-60),len(c)-12)]
         base=sum(prior)/len(prior) if prior else 0;rv=sum(recent)/len(recent) if recent else 0
         if base>0 and rv/base>=2.2:score+=14;signals.append({"name":"قفزة التقلب المحقق","value":round(rv/base,2),"weight":14})
     book=None
@@ -195,7 +195,7 @@ def market_score(t,b,fast=None):
         macro=sum(float(v["risk"])*weights.get(v.get("id"),1.0) for v in usable)/max(wsum,1e-9)
         base=s; s=round(base*.72+macro*.28)
         why.append("تم دمج محركات الأسواق العالمية المتاحة في درجة الخطر")
-        confidence=round(40+60*min(1,len(valid)/6))
+        confidence=round(40+60*min(1,len(usable)/6))
     else:
         macro=None; confidence=round(40+60*min(1,len(valid)/6))
         why.append("بيانات المحركات العالمية غير مكتملة؛ الدرجة تعتمد على بيانات Bitget المتاحة فقط")
@@ -362,7 +362,8 @@ def rebalance(pid,t,b,m,fastbars=None):
             prior=c.execute("SELECT score FROM risk_history WHERE pid=? AND symbol=? ORDER BY id DESC LIMIT ?",(pid,sym,RECOVERY_CONFIRMATIONS)).fetchall()
             current=float(a["exposure"] or 0);desired=float(r["exposure"]);emergency=bool(m.get("fastMetrics",{}).get("emergency"))
             if desired>current:
-                safe=len(prior)>=RECOVERY_CONFIRMATIONS and all(float(x[0])<r["score"]-2 for x in prior[:RECOVERY_CONFIRMATIONS])
+                threshold=25 if desired>=1 else 40 if desired>=.8 else 55 if desired>=.6 else 70 if desired>=.4 else 85
+                safe=len(prior)>=RECOVERY_CONFIRMATIONS and all(float(x[0])<threshold for x in prior[:RECOVERY_CONFIRMATIONS])
                 if not safe:desired=current;r["state"]="انتظار تأكيد التعافي"
                 else:desired=min(desired,current+.10);r["state"]="عودة تدريجية مؤكدة"
             elif desired<current:
