@@ -43,9 +43,18 @@ def init():
         CREATE TABLE IF NOT EXISTS risk_history(id INTEGER PRIMARY KEY AUTOINCREMENT,pid TEXT,symbol TEXT,score REAL,created TEXT);
         CREATE INDEX IF NOT EXISTS risk_history_lookup ON risk_history(pid,symbol,id DESC);
         CREATE TABLE IF NOT EXISTS market_risk_history(id INTEGER PRIMARY KEY AUTOINCREMENT,score REAL,created TEXT);
+        CREATE TABLE IF NOT EXISTS state_cache(key TEXT PRIMARY KEY,value TEXT,updated REAL);
         """)
         cols={x[1] for x in c.execute("PRAGMA table_info(assets)").fetchall()}
         if "reason" not in cols:c.execute("ALTER TABLE assets ADD COLUMN reason TEXT DEFAULT ''")
+        for key in ("market_snapshot","drivers_snapshot"):
+            row=c.execute("SELECT value,updated FROM state_cache WHERE key=?",(key,)).fetchone()
+            if row:
+                try:
+                    value=json.loads(row["value"])
+                    if key=="market_snapshot":S["market"]=value;S["updated"]=float(row["updated"])
+                    else:S["drivers"]=value;S["drivers_updated"]=float(row["updated"])
+                except Exception:pass
 def fetch(url,timeout=7,retries=2):
     last=None
     for attempt in range(retries+1):
@@ -187,8 +196,7 @@ def market_score(t,b,fast=None):
     for v in valid:
         age=now-float(v.get("updated_ts") or now)
         stale_limit=72*3600 if datetime.now(timezone.utc).weekday()>=5 else 2*3600
-        if v.get("source")=="Yahoo Finance" and age>1800:continue
-        if v.get("source")=="Yahoo Finance" and age>stale_limit:continue
+        if v.get("source")=="Yahoo Finance" and (v.get("status")=="السوق مغلق" or age>7200):continue
         usable.append(v)
     if len(usable)>=3:
         wsum=sum(weights.get(v.get("id"),1.0) for v in usable)
@@ -226,6 +234,12 @@ def asset_risk(sym,t,b,m,fastbars=None):
     score=round(min(100,s+systemic));e,label=exposure(score)
     if m.get("fastSignals"):why.extend(["السوق العام: "+x["name"] for x in m["fastSignals"][:2]])
     return {"score":score,"exposure":e,"state":label,"reasons":why,"correlationBTC":round(corr,2),"liquidityUSDT":round(liquidity)}
+def us_market_open():
+    try:
+        from zoneinfo import ZoneInfo
+        now=datetime.now(ZoneInfo("America/New_York"))
+        return now.weekday()<5 and (now.hour>9 or (now.hour==9 and now.minute>=30)) and now.hour<16
+    except Exception:return False
 def yahoo_driver(driver_id,symbol,name,kind):
     url="https://query1.finance.yahoo.com/v8/finance/chart/"+symbol+"?range=5d&interval=15m"
     j=fetch(url); result=(j.get("chart",{}).get("result") or [None])[0]
@@ -239,7 +253,10 @@ def yahoo_driver(driver_id,symbol,name,kind):
     elif kind=="positive": risk=max(0,min(100,50+c24*35))
     elif kind=="volatility": risk=max(0,min(100,50+c24*3))
     else: risk=max(0,min(100,50+c24*5))
-    ts=float(result.get("meta",{}).get("regularMarketTime") or time.time());age=max(0,time.time()-ts)
+    ts=float(result.get("meta",{}).get("regularMarketTime") or 0);age=max(0,time.time()-ts) if ts else 1e12
+    opened=us_market_open()
+    if not opened:return {"id":driver_id,"name":name,"value":round(last,4),"change1h":None,"change24h":None,"risk":None,"source":"Yahoo Finance","updated":stamp(),"updated_ts":ts,"ageSeconds":round(age),"quality":"السوق مغلق","status":"السوق مغلق"}
+    if age>7200:raise RuntimeError("بيانات Yahoo متأخرة أكثر من ساعتين")
     return {"id":driver_id,"name":name,"value":round(last,4),"change1h":round(c1,3),"change24h":round(c24,3),"risk":round(risk,1),"source":"Yahoo Finance","updated":stamp(),"updated_ts":ts,"ageSeconds":round(age),"quality":"طازج" if age<1800 else "متأخر","status":"متصل" if age<7200 else "متأخر"}
 def load_macro_drivers():
     specs=[("NASDAQ","%5ENDX","Nasdaq 100","inverse"),("SPX","%5EGSPC","S&P 500","inverse"),("DXY","DX-Y.NYB","مؤشر الدولار DXY","positive"),("VIX","%5EVIX","مؤشر التقلب VIX","volatility"),("US10Y","%5ETNX","عائد سندات 10 سنوات","positive")]
@@ -265,16 +282,32 @@ def load_macro_drivers():
     except Exception as e:
         out["BTC_BOOK"]={"id":"BTC_BOOK","name":"دفتر أوامر BTC الفوري","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Bitget Spot"}
     try:
-        f=fetch("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT")
-        funding=float(f.get("lastFundingRate") or 0)*100
-        oi=fetch("https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT",timeout=5,retries=1)
-        hist=fetch("https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=5m&limit=2",timeout=5,retries=1)
-        oi_value=float(oi.get("openInterest") or 0);oi_change=None
-        if len(hist)>=2 and float(hist[0].get("sumOpenInterestValue") or 0)>0:oi_change=(float(hist[-1].get("sumOpenInterestValue") or 0)/float(hist[0].get("sumOpenInterestValue"))-1)*100
-        funding_hist=fetch("https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=2",timeout=5,retries=1)
+        funding_source="Binance Futures Public API"
+        try:
+            f=fetch("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT",timeout=5,retries=1)
+            funding=float(f.get("lastFundingRate") or 0)*100
+            oi=fetch("https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT",timeout=5,retries=1)
+            oi_value=float(oi.get("openInterest") or 0)
+            hist=fetch("https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=5m&limit=2",timeout=5,retries=1)
+            funding_hist=fetch("https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=2",timeout=5,retries=1)
+        except Exception:
+            funding_source="Bybit Public API"
+            f=fetch("https://api.bybit.com/v5/market/funding/history?category=linear&symbol=BTCUSDT&limit=2",timeout=6,retries=1).get("result",{}).get("list",[])
+            if not f:raise RuntimeError("Binance محجوب وBybit لم يُرجع سجل التمويل")
+            funding=float(f[0].get("fundingRate") or 0)*100
+            oi_data=fetch("https://api.bybit.com/v5/market/open-interest?category=linear&symbol=BTCUSDT&intervalTime=5min&limit=2",timeout=6,retries=1).get("result",{}).get("list",[])
+            oi_value=float(oi_data[0].get("openInterest") or 0) if oi_data else 0
+            hist=[{"sumOpenInterestValue":x.get("openInterestValue"),"timestamp":x.get("timestamp")} for x in oi_data]
+            funding_hist=[{"fundingRate":x.get("fundingRate"),"fundingTime":x.get("fundingRateTimestamp")} for x in f]
+        oi_change=None
+        if len(hist)>=2:
+            hist=sorted(hist,key=lambda x:int(x.get("timestamp",0)))
+            first=float(hist[0].get("sumOpenInterestValue") or 0);last=float(hist[-1].get("sumOpenInterestValue") or 0)
+            if first>0:oi_change=(last/first-1)*100
+        funding_hist=sorted(funding_hist,key=lambda x:int(x.get("fundingTime") or 0))
         funding_change=(float(funding_hist[-1].get("fundingRate") or 0)-float(funding_hist[0].get("fundingRate") or 0))*100 if len(funding_hist)>=2 else None
         risk=max(0,min(100,50+abs(funding)*1000+max(0,oi_change or 0)*1.5))
-        out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"ازدحام التمويل والفائدة المفتوحة BTC","value":round(funding,5),"openInterest":oi_value,"oiChange5m":round(oi_change,3) if oi_change is not None else None,"fundingChange":round(funding_change,5) if funding_change is not None else None,"change1h":None,"change24h":None,"risk":round(risk,1),"source":"Binance Futures Public API","updated":stamp(),"updated_ts":time.time(),"status":"متصل","note":"مؤشر عقود عام فقط؛ لا توجد أوامر Futures"}
+        out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"ازدحام التمويل والفائدة المفتوحة BTC","value":round(funding,5),"openInterest":oi_value,"oiChange5m":round(oi_change,3) if oi_change is not None else None,"fundingChange":round(funding_change,5) if funding_change is not None else None,"change1h":None,"change24h":None,"risk":round(risk,1),"source":funding_source,"updated":stamp(),"updated_ts":time.time(),"status":"متصل","note":"مؤشر عقود عام فقط؛ لا توجد أوامر Futures"}
     except Exception as e:
         out["BTC_FUNDING"]={"id":"BTC_FUNDING","name":"معدل تمويل BTC","status":"غير متاح","error":str(e)[:120],"risk":None,"source":"Binance Public API"}
     try:
@@ -291,6 +324,7 @@ def load_macro_drivers():
         if v.get("status")=="متصل":v.setdefault("updated_ts",time.time());v.setdefault("quality","طازج")
         else:v["quality"]="غير متاح"
     with LOCK:S["drivers"]=out;S["drivers_updated"]=time.time()
+    with conn() as c:c.execute("INSERT OR REPLACE INTO state_cache(key,value,updated) VALUES(?,?,?)",("drivers_snapshot",json.dumps(out,ensure_ascii=False),S["drivers_updated"]))
     print("MACRO_DRIVERS "+json.dumps({k:v.get("status") for k,v in out.items()},ensure_ascii=False),flush=True)
 def macro_engine():
     while True:
@@ -314,6 +348,7 @@ def refresh():
     t=tickers(); b=candles("BTC"); m=market_score(t,b)
     with LOCK:S.update(tickers=t,market=m,updated=time.time(),price_updated=time.time(),error=None,confidence=m.get("confidence",100))
     with conn() as c:
+        c.execute("INSERT OR REPLACE INTO state_cache(key,value,updated) VALUES(?,?,?)",("market_snapshot",json.dumps(m,ensure_ascii=False),S["updated"]))
         c.execute("INSERT INTO market_risk_history(score,created) VALUES(?,?)",(m["score"],stamp()))
         c.execute("DELETE FROM market_risk_history WHERE id NOT IN (SELECT id FROM market_risk_history ORDER BY id DESC LIMIT 240)")
 def portfolio(pid):
@@ -333,7 +368,7 @@ def portfolio(pid):
     risk_values=[(float(a["risk"]),float(a["qty"])*float(t.get(a["symbol"],{}).get("price") or a["last"] or 0)) for a in aa if a["risk"] is not None]
     risk_weight=sum(v for _,v in risk_values)
     portfolio_risk=sum(r*v for r,v in risk_values)/risk_weight if risk_weight>0 else None
-    return {"id":p["id"],"name":p["name"],"cash":p["cash"],"initial":p["initial_cash"],"equity":equity,"invested":invested,"pnl":equity-p["initial_cash"],"pnlPct":(equity/p["initial_cash"]-1)*100,"riskScore":round(portfolio_risk,1) if portfolio_risk is not None else None,"riskLabel":risk_label(portfolio_risk) if portfolio_risk is not None else "بانتظار البيانات","active":bool(p["active"]),"assets":assets,"trades":[dict(x) for x in tt]}
+    return {"id":p["id"],"name":p["name"],"cash":p["cash"],"initial":p["initial_cash"],"equity":equity,"invested":invested,"pnl":equity-p["initial_cash"],"pnlPct":(equity/p["initial_cash"]-1)*100,"riskScore":round(portfolio_risk,1) if portfolio_risk is not None else None,"dataWarning":"قد لا تكفي حدود Bitget الدنيا لبعض العملات عند توزيع رأس المال على عدد كبير من الأصول" if len(aa)>10 else None,"riskLabel":risk_label(portfolio_risk) if portfolio_risk is not None else "بانتظار البيانات","active":bool(p["active"]),"assets":assets,"trades":[dict(x) for x in tt]}
 def rebalance(pid,t,b,m,fastbars=None):
     with conn() as c:
         p=c.execute("SELECT * FROM portfolios WHERE id=?",(pid,)).fetchone()
@@ -376,7 +411,8 @@ def rebalance(pid,t,b,m,fastbars=None):
                 if not safe:desired=current;r["state"]="انتظار تأكيد التعافي"
                 else:desired=min(desired,current+.10);r["state"]="عودة تدريجية مؤكدة"
             elif desired<current:
-                if not (emergency or r["score"]>=70 or len(prior)>=FAST_SIGNAL_CONFIRMATIONS):desired=current;r["state"]="تأكيد إشارة الخطر"
+                confirmed=emergency or r["score"]>=82 or (len(prior)>=FAST_SIGNAL_CONFIRMATIONS and float(prior[0][0])>=55 and float(prior[1][0])>=55)
+                if not confirmed:desired=current;r["state"]="تأكيد إشارة الخطر"
                 else:r["state"]="تخفيف سريع"
             r["exposure"]=desired
             r["reason"]="؛ ".join(r.get("reasons",[])) or r["state"]
@@ -400,7 +436,7 @@ def rebalance(pid,t,b,m,fastbars=None):
                     fill=price*(1+SLIP); bought=spend/(fill*(1+FEE)); newqty=qty+bought
                     avg=((qty*avg)+(bought*fill*(1+FEE)))/newqty
                     cash-=spend
-                    c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",(pid,sym,"BUY",bought,fill,spend,spend*FEE,"إعادة دخول تدريجية بعد تأكيد استقرار الخطر | درجة "+str(r["score"])+"/100",stamp()))
+                    c.execute("INSERT INTO trades(pid,symbol,side,qty,price,notional,fee,reason,created) VALUES(?,?,?,?,?,?,?,?,?)",(pid,sym,"BUY",bought,fill,spend,spend*FEE,("دخول أولي للمحفظة" if qty<=1e-12 else "إعادة دخول تدريجية بعد تأكيد استقرار الخطر")+" | درجة "+str(r["score"])+"/100",stamp()))
                     qty=newqty
             else:
                 sell=min(qty,(-delta)/price)
@@ -454,7 +490,7 @@ def engine():
 def dashboard():
     with conn() as c: ids=[x[0] for x in c.execute("SELECT id FROM portfolios ORDER BY rowid DESC")]
     with conn() as c: market_history=[float(x[0]) for x in c.execute("SELECT score FROM market_risk_history ORDER BY id DESC LIMIT 60").fetchall()][::-1]
-    return {"mode":"PAPER_ONLY","market":S["market"],"marketHistory":market_history,"drivers":S.get("drivers",{}),"driversUpdated":S.get("drivers_updated",0),"confidence":S["confidence"],"updated":S["updated"],"priceUpdated":S["price_updated"],"priceRefreshSeconds":PRICE_REFRESH,"error":S["error"],"portfolios":[portfolio(x) for x in ids]}
+    return {"mode":"PAPER_ONLY","market":S["market"],"marketHistory":market_history,"drivers":S.get("drivers",{}),"driversUpdated":S.get("drivers_updated",0),"confidence":S["confidence"],"updated":S["updated"],"priceUpdated":S["price_updated"],"priceRefreshSeconds":PRICE_REFRESH,"marketStale":bool(S["updated"] and time.time()-S["updated"]>REFRESH*3),"error":S["error"],"portfolios":[portfolio(x) for x in ids]}
 def send(h,code,obj):
     b=json.dumps(obj,ensure_ascii=False,default=str).encode();h.send_response(code);h.send_header("Content-Type","application/json; charset=utf-8");h.send_header("Cache-Control","no-store");h.send_header("Content-Length",str(len(b)));h.end_headers();h.wfile.write(b)
 HTML=r'''<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BalanceGuard Paper</title><style>
